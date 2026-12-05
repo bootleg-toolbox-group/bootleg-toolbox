@@ -190,6 +190,9 @@ pub struct Options {
     pub collapsed_view: bool,
     /// Table columns the user chose to hide (by title).
     pub hidden_columns: Vec<String>,
+    /// The user has chosen the columns (View menu): without a choice, Bits and Rate stay
+    /// hidden (the Format column gives them).
+    pub columns_chosen: bool,
     /// After a torrent is made: open the show's .ffp and info file, to copy them into the
     /// upload form.
     pub open_after_torrent: bool,
@@ -301,6 +304,7 @@ impl Default for Options {
             after_flac_old: true,
             after_flac_ffp: true,
             hidden_columns: Vec::new(),
+            columns_chosen: false,
             open_after_torrent: false,
             tag_scheme: Default::default(),
             tag_write: true,

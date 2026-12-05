@@ -105,6 +105,11 @@ impl Format {
     }
 
     /// Concert videos: their sound is read, and they are tracks only in a show made of them.
+    /// A video file or a DVD title (the badge is coloured as video).
+    pub fn is_video(self) -> bool {
+        self.video() || self == Format::Vob
+    }
+
     pub fn video(self) -> bool {
         matches!(self, Format::Mp4 | Format::Mov | Format::Mkv)
     }
@@ -216,6 +221,14 @@ impl Codec {
     }
 }
 
+/// Format families of the list: lossless, lossy, video.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Family {
+    Lossless,
+    Lossy,
+    Video,
+}
+
 #[derive(Clone, Debug)]
 pub struct AudioInfo {
     pub format: Format,
@@ -278,6 +291,37 @@ impl AudioInfo {
         }
     }
 
+    /// The family a format badge is coloured by: lossless, lossy or video.
+    pub fn family(&self) -> Family {
+        if self.format.is_video() {
+            Family::Video
+        } else if self.lossy() {
+            Family::Lossy
+        } else {
+            Family::Lossless
+        }
+    }
+
+    /// What the format badge says: the codec of an audio container ("ALAC"), the format
+    /// otherwise ("FLAC", "MKV" for a video).
+    pub fn badge_name(&self) -> &'static str {
+        if self.format.is_video() { self.format.name() } else { self.name() }
+    }
+
+    /// "16/44.1" ("24/96 float"); the rate alone ("44.1") for a lossy format.
+    pub fn resolution(&self) -> String {
+        let rate = trim_float(self.rate as f64 / 1000.0);
+        if self.lossy() {
+            return rate;
+        }
+        format!("{}{}/{rate}", self.bits, if self.float { " float" } else { "" })
+    }
+
+    /// More than 16 bits or more than 44.1 kHz (lossless only).
+    pub fn hires(&self) -> bool {
+        !self.lossy() && (self.bits > 16 || self.rate > 44100)
+    }
+
     pub fn rate_label(&self) -> String {
         format!("{} kHz", trim_float(self.rate as f64 / 1000.0))
     }
@@ -296,6 +340,17 @@ pub fn trim_float(value: f64) -> String {
     let text = format!("{value:.3}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
     text.to_string()
+}
+
+/// "1:08" / "1:44:24": the list's clock, minutes and seconds under an hour.
+pub fn fmt_clock(seconds: f64) -> String {
+    let total = libm::round(seconds.max(0.0)) as u64;
+    let (h, m, s) = (total / 3600, total % 3600 / 60, total % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }
 
 /// "1h28m48s" / "59m33s", like the folder names of the collection.
@@ -1368,6 +1423,17 @@ pub fn file_crc32(path: &Path, cancel: &AtomicBool) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_has_hours_only_from_an_hour() {
+        assert_eq!(fmt_clock(0.0), "0:00");
+        assert_eq!(fmt_clock(68.0), "1:08");
+        assert_eq!(fmt_clock(59.6), "1:00");
+        assert_eq!(fmt_clock(3599.0), "59:59");
+        assert_eq!(fmt_clock(3600.0), "1:00:00");
+        assert_eq!(fmt_clock(6264.0), "1:44:24");
+        assert_eq!(fmt_clock(-3.0), "0:00");
+    }
 
     #[test]
     fn aiff_length_and_sound() {

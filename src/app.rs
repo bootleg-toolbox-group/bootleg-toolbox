@@ -13,7 +13,7 @@ use winit::raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, WindowHandle,
 };
 
-use crate::audio::{fmt_total, AudioInfo};
+use crate::audio::{fmt_clock, fmt_total, AudioInfo, Family};
 use crate::files::{file_name, rel_posix, scan_paths, Show};
 use crate::encode::Mp3Mode;
 use crate::ops::{self, Level, Msg, Op, Options, Target, ThemeChoice, Tracker, APP_NAME, APP_VERSION};
@@ -495,6 +495,89 @@ fn lineage_colours(kind: &str, dark: bool) -> (Color32, Color32) {
         (_, false) => (rgb(242, 227, 204), rgb(122, 62, 6)),
         (_, true) => (rgb(74, 46, 18), rgb(242, 201, 149)),
     }
+}
+
+/// A format badge's colours: (fill, text), one hue for each family.
+fn family_colours(family: Family, dark: bool) -> (Color32, Color32) {
+    let rgb = Color32::from_rgb;
+    match (family, dark) {
+        (Family::Lossless, false) => (rgb(222, 242, 232), rgb(18, 92, 64)),
+        (Family::Lossless, true) => (rgb(24, 58, 44), rgb(139, 214, 176)),
+        (Family::Lossy, false) => (rgb(254, 228, 205), rgb(145, 62, 0)),
+        (Family::Lossy, true) => (rgb(80, 45, 20), rgb(247, 181, 120)),
+        (Family::Video, false) => (rgb(248, 225, 240), rgb(135, 35, 100)),
+        (Family::Video, true) => (rgb(70, 30, 56), rgb(238, 170, 215)),
+    }
+}
+
+/// The text colour of a high resolution (more than 16 bits or 44.1 kHz).
+fn hires_colour(dark: bool) -> Color32 {
+    if dark { Color32::from_rgb(190, 150, 255) } else { Color32::from_rgb(111, 45, 189) }
+}
+
+/// A format badge: "FLAC", "MP3"... on the colour of its family.
+fn format_badge(ui: &mut egui::Ui, name: &str, family: Family, compact: bool) -> egui::Response {
+    let (fill, ink) = family_colours(family, DARK_THEME.load(Ordering::Relaxed));
+    let size = if compact { 10.0 } else { 11.0 };
+    pill(ui, name.to_string(), egui::FontId::new(size, crate::fonts::bold()), fill, ink)
+}
+
+/// One line of text cut at `max_width` ("…"), without egui's own tooltip of the full text:
+/// the caller gives a single tooltip (`name_tip`).
+fn elided_label(ui: &mut egui::Ui, text: RichText, max_width: f32) -> egui::Response {
+    let mut job = egui::WidgetText::from(text).into_layout_job(ui.style(), egui::FontSelection::Default, egui::Align::Center);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(0.0));
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let (rect, response) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    ui.painter().galley(rect.min, galley, ui.visuals().text_color());
+    response
+}
+
+/// The one tooltip of a name: the full name in bold, the path under it.
+fn name_tip(response: egui::Response, name: &str, path: &Path) -> egui::Response {
+    response.on_hover_ui(|ui| {
+        ui.set_max_width(520.0);
+        ui.label(RichText::new(name).family(crate::fonts::bold()));
+        ui.label(RichText::new(path.display().to_string()).color(Palette::now().weak));
+    })
+}
+
+/// What the Format column says of a show: its most common format and resolution, and
+/// whether its tracks mix several.
+struct ShowFormat {
+    name: &'static str,
+    family: Family,
+    resolution: String,
+    hires: bool,
+    /// The combinations found, with their track counts, when they are not all the same.
+    mixed: Option<String>,
+}
+
+fn show_format(files: &[PathBuf], info: &HashMap<PathBuf, AudioInfo>) -> Option<ShowFormat> {
+    let mut found: std::collections::BTreeMap<(&'static str, String), (usize, &AudioInfo)> = std::collections::BTreeMap::new();
+    for i in files.iter().filter_map(|f| info.get(f)) {
+        found.entry((i.badge_name(), i.resolution())).or_insert((0, i)).0 += 1;
+    }
+    // The most common one; the first of them (by name) on a tie.
+    let (_, (_, top)) = found.iter().max_by_key(|(k, (n, _))| (*n, std::cmp::Reverse((*k).clone())))?;
+    let mixed = (found.len() > 1).then(|| {
+        let mut parts: Vec<(usize, String)> = found.iter().map(|((name, res), (n, _))| (*n, format!("{name} {res}: {}", crate::ops::plural(*n, "track", "tracks")))).collect();
+        parts.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+        parts.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n")
+    });
+    Some(ShowFormat { name: top.badge_name(), family: top.family(), resolution: top.resolution(), hires: top.hires(), mixed })
+}
+
+/// A length on the list's clock, pushed to the right of a fixed slot (the width of
+/// "0:00:00": the digits are all as wide, so the clocks line up on their last digit; a
+/// right-to-left layout would stretch the column fitted to its content).
+fn clock_cell(ui: &mut egui::Ui, text: RichText, font: egui::FontId, tip: String) {
+    let width = |s: &str| ui.fonts(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x);
+    // The slot is the same on every row, whatever its font, so that the last digits line up.
+    let slot = ui.fonts(|f| f.layout_no_wrap("0:00:00".to_string(), egui::TextStyle::Body.resolve(ui.style()), Color32::WHITE).size().x);
+    let used = width(text.text());
+    ui.add_space((slot - used).max(0.0));
+    ui.label(text.font(font)).on_hover_text(tip);
 }
 
 /// The recording source of a show: from its folder name, else from the "Source:" lines of
@@ -1039,6 +1122,8 @@ impl Running {
 /// The width the status bar keeps on its right while a task runs: the view buttons (the
 /// selection gets what is left).
 const STATUS_RIGHT: f32 = 130.0;
+/// What an audio CD holds, in seconds (80 minutes).
+const CD_SECONDS: f64 = 80.0 * 60.0;
 
 fn time_left(seconds: f64) -> String {
     let minutes = libm::round(seconds / 60.0) as u64;
@@ -1203,8 +1288,8 @@ impl Col {
     fn describe(self) -> &'static str {
         match self {
             Col::Name => "File or show name",
-            Col::Format => "Audio format",
-            Col::Length => "Length (minutes:seconds.frames for CD audio)",
+            Col::Format => "Audio format (lossless, lossy or video), bit depth and sample rate (hi-res in violet; on a track, only when it differs from its show)",
+            Col::Length => "Length (m:ss, h:mm:ss from an hour; hover a track for minutes:seconds.frames on CD audio)",
             Col::Wave => "Outline of the sound (its loudness), once Lossless?, Speed? or a spectrogram has read the file: fades, silences, level jumps",
             Col::Rate => "Sample rate",
             Col::Bits => "Bit depth",
@@ -1226,6 +1311,8 @@ impl Col {
         match self {
             Col::Name => Column::initial(300.0).at_least(150.0).clip(true),
             Col::Wave => Column::initial(96.0).at_least(40.0).clip(true),
+            // Room for a badge, the resolution and "Mixed" (the fit only sees the rows in view).
+            Col::Format => Column::auto().at_least(180.0).clip(true).auto_size_this_frame(fit),
             _ => Column::auto().at_least(24.0).clip(true).auto_size_this_frame(fit),
         }
     }
@@ -1396,10 +1483,21 @@ impl App {
         app
     }
 
+    /// The columns the user hid; without a choice of theirs, Bits and Rate (the Format column
+    /// gives them).
+    fn hidden_columns(&self) -> Vec<String> {
+        if self.opt.columns_chosen || !self.opt.hidden_columns.is_empty() {
+            self.opt.hidden_columns.clone()
+        } else {
+            vec![Col::Bits.title().to_string(), Col::Rate.title().to_string()]
+        }
+    }
+
     fn visible_columns(&self) -> Vec<Col> {
+        let hidden = self.hidden_columns();
         Col::ALL
             .into_iter()
-            .filter(|c| *c == Col::Name || !self.opt.hidden_columns.iter().any(|t| t == c.title()))
+            .filter(|c| *c == Col::Name || !hidden.iter().any(|t| t == c.title()))
             // The compact view leaves out what the Format column then gives.
             .filter(|c| !(self.opt.compact && matches!(c, Col::Bits | Col::Rate | Col::Ch)))
             .collect()
@@ -3639,6 +3737,20 @@ impl App {
                         } else {
                             RichText::new(format!("Selected: {counts}"))
                         };
+                        // The length of the selection, with a flag past what a CD holds (80 min).
+                        if !self.selected.is_empty() {
+                            let (seconds, complete) = show_length(&files, &self.info);
+                            if seconds > 0.0 {
+                                let suffix = if complete { "" } else { " +" };
+                                if seconds > CD_SECONDS {
+                                    ui.label(colored("▲ over 80 min", Level::Warn))
+                                        .on_hover_text("Longer than an 80-minute CD: it will not fit on one disc");
+                                }
+                                ui.label(RichText::new(format!("{}{suffix}", fmt_clock(seconds))).family(crate::fonts::bold()))
+                                    .on_hover_text(format!("Length of the selection, each track counted once ({:.1} s)", seconds));
+                                ui.add_space(4.0);
+                            }
+                        }
                         // On one line, cut short when a task leaves little room; left out when none.
                         if ui.available_width() > 60.0 {
                             ui.add(egui::Label::new(text).truncate());
@@ -4244,19 +4356,34 @@ impl App {
                     } else {
                         crate::files::show_name(&show.root)
                     };
-                    ui.label(RichText::new(label).family(crate::fonts::bold())).on_hover_text(show.root.display().to_string());
+                    // The number of tracks stays in view at the right; the name is cut before it.
+                    let count = RichText::new(crate::ops::plural(show.files.len(), "track", "tracks")).size(12.0).color(Palette::now().weak);
+                    let count_width = ui.fonts(|f| f.layout_no_wrap(count.text().to_string(), egui::FontId::proportional(12.0), Color32::WHITE).size().x);
+                    let room = ui.available_width() - count_width - ui.spacing().item_spacing.x;
+                    let name = elided_label(ui, RichText::new(&label).family(crate::fonts::bold()), room);
+                    name_tip(name, &label, &show.root);
+                    ui.label(count);
                 }).1),
-                Col::Format => {
-                    let mut labels: Vec<String> = infos.iter().map(|i| i.label()).collect();
-                    labels.sort();
-                    labels.dedup();
-                    responses.push(row.col(|ui| { ui.label(labels.join(", ")); }).1);
-                }
+                Col::Format => responses.push(row.col(|ui| {
+                    let Some(format) = show_format(&show.files, &self.info) else { return };
+                    let tip = format.mixed.clone().unwrap_or_else(|| format!("{} {}, all the tracks", format.name, format.resolution));
+                    format_badge(ui, format.name, format.family, self.opt.compact).on_hover_text(&tip);
+                    let text = RichText::new(&format.resolution).size(12.0);
+                    if format.hires {
+                        ui.label(text.color(hires_colour(DARK_THEME.load(Ordering::Relaxed)))).on_hover_text("High resolution: more than 16 bits or more than 44.1 kHz");
+                    } else {
+                        ui.label(text.color(Palette::now().weak));
+                    }
+                    if format.mixed.is_some() {
+                        badge(ui, "Mixed", Level::Warn).on_hover_text(format!("The tracks do not all share one format and resolution:\n{}", tip));
+                    }
+                }).1),
                 Col::Length => responses.push(row.col(|ui| {
                     if !infos.is_empty() {
                         let (total, complete) = show_length(&show.files, &self.info);
                         let suffix = if complete { "" } else { " +" };
-                        ui.label(format!("{}{suffix}", fmt_total(total)));
+                        let tip = format!("{}{}: {:.1} s, each track counted once", fmt_total(total), suffix, total);
+                        clock_cell(ui, RichText::new(format!("{}{suffix}", fmt_clock(total))), egui::TextStyle::Body.resolve(ui.style()), tip);
                     }
                 }).1),
                 Col::Rate | Col::Bits | Col::Ch | Col::Wave => responses.push(row.col(|_| {}).1),
@@ -4313,7 +4440,8 @@ impl App {
                 Col::Length => responses.push(row.col(|ui| {
                     let (total, complete) = show_length(&files, &self.info);
                     if total > 0.0 {
-                        ui.label(RichText::new(format!("{}{}", fmt_total(total), if complete { "" } else { " +" })).size(12.0).color(p.weak));
+                        let suffix = if complete { "" } else { " +" };
+                        clock_cell(ui, RichText::new(format!("{}{suffix}", fmt_clock(total))).color(p.weak), egui::FontId::proportional(12.0), format!("{}{suffix}: {:.1} s, this disc", fmt_total(total), total));
                     }
                 }).1),
                 _ => responses.push(row.col(|_| {}).1),
@@ -4336,20 +4464,59 @@ impl App {
                         let centre = egui::pos2(left + 13.0, ui.max_rect().center().y);
                         ui.painter().circle_stroke(centre, 3.5, egui::Stroke::new(1.5f32, Palette::now().weak.gamma_multiply(0.6)));
                     }
-                    ui.label(rel_posix(path, &show.root)).on_hover_text(path.display().to_string());
+                    let full = rel_posix(path, &show.root);
+                    let response = elided_label(ui, RichText::new(&full), ui.available_width());
+                    name_tip(response, &full, path);
                 }).1),
-                Col::Format => {
-                    let format = match (self.opt.compact, info) {
-                        (true, Some(i)) => i.label(),
+                Col::Format => responses.push(row.col(|ui| {
+                    let (name, family) = match info {
+                        Some(i) => (i.badge_name(), i.family()),
+                        None => match crate::audio::Format::from_path(path) {
+                            Some(f) => (f.name(), if f.is_video() { Family::Video } else if f.lossy() { Family::Lossy } else { Family::Lossless }),
+                            None => return,
+                        },
+                    };
+                    let tip = match info {
                         // A container: what it holds, and whether that loses information.
-                        (false, Some(i)) if i.format.container() && i.codec.is_some() => {
+                        Some(i) if i.format.container() && i.codec.is_some() => {
                             format!("{} · {} ({})", i.format.name(), i.name(), if i.lossy() { "lossy" } else { "lossless" })
                         }
-                        _ => crate::audio::Format::from_path(path).map(|f| f.name()).unwrap_or("").to_string(),
+                        Some(i) => i.label(),
+                        None => name.to_string(),
                     };
-                    responses.push(row.col(|ui| { ui.label(format); }).1);
-                }
-                Col::Length => responses.push(row.col(|ui| { ui.label(info.map(|i| i.length()).unwrap_or_default()); }).1),
+                    format_badge(ui, name, family, self.opt.compact).on_hover_text(tip);
+                    // The resolution of a track: when it is not its show's (in bold), always in
+                    // the compact view, which has no Bits or Rate column.
+                    if let Some(i) = info {
+                        let usual = show_format(&show.files, &self.info).map(|f| f.resolution);
+                        let differs = usual.as_deref().is_some_and(|u| u != i.resolution());
+                        if differs || self.opt.compact {
+                            let dark = DARK_THEME.load(Ordering::Relaxed);
+                            let text = RichText::new(i.resolution()).size(11.0);
+                            let text = match (i.hires(), differs) {
+                                (true, true) => text.color(hires_colour(dark)).family(crate::fonts::bold()),
+                                (true, false) => text.color(hires_colour(dark)),
+                                (false, true) => text.color(Palette::now().accent).family(crate::fonts::bold()),
+                                (false, false) => text.color(Palette::now().weak),
+                            };
+                            let tip = match (differs, i.hires()) {
+                                (true, true) => "Different from the rest of the show; high resolution",
+                                (true, false) => "Different from the rest of the show",
+                                (false, true) => "High resolution: more than 16 bits or more than 44.1 kHz",
+                                (false, false) => "",
+                            };
+                            let response = ui.label(text);
+                            if !tip.is_empty() {
+                                response.on_hover_text(tip);
+                            }
+                        }
+                    }
+                }).1),
+                Col::Length => responses.push(row.col(|ui| {
+                    if let Some(i) = info {
+                        clock_cell(ui, RichText::new(fmt_clock(i.seconds())), egui::TextStyle::Body.resolve(ui.style()), i.length());
+                    }
+                }).1),
                 Col::Wave => responses.push(row.col(|ui| {
                     if let Some(levels) = self.waves.get(path) {
                         paint_wave(ui, levels).on_hover_text("Outline of the sound (its loudness, scaled to the loudest part), from the last analysis that read the file");
@@ -4471,6 +4638,8 @@ impl App {
                 Action::Remove => self.remove_selected(),
                 Action::ToggleColumn(col) => {
                     self.fit_columns = true;
+                    self.opt.hidden_columns = self.hidden_columns();
+                    self.opt.columns_chosen = true;
                     let title = col.title().to_string();
                     if !self.opt.hidden_columns.contains(&title) {
                         self.opt.hidden_columns.push(title);
@@ -4498,6 +4667,7 @@ impl App {
                 }
                 Action::ShowAllColumns => {
                     self.opt.hidden_columns.clear();
+                    self.opt.columns_chosen = true;
                     self.fit_columns = true;
                 }
                 Action::OpenReport(kind, path) => {

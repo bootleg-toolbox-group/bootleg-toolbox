@@ -318,11 +318,15 @@ The interface is one compact window, close in spirit to TLH: a list of shows and
 
 ### The table
 
-- Columns: Name, Format, Bits, Rate, Length, Wave, Ch, SBE, Source, Speed, Result. Any of them can be hidden (View menu or right-click on the header), and widths are remembered.
+- Columns: Name, Format, Bits, Rate, Length, Wave, Ch, SBE, Source, Speed, Result. Any of them can be hidden (View menu or right-click on the header), and the choice and the widths are remembered. Bits and Rate are hidden until you choose otherwise, since the Format column gives them.
+- **Format:** a badge coloured by family (lossless, lossy, video), then the bit depth and sample rate ("16/44.1"; the rate alone for a lossy file). A show's row gives its most common format and resolution, with a **Mixed** badge when its tracks do not all share them (hover it for the list). A track shows its resolution only when it differs from its show's, in bold. High resolution (more than 16 bits or more than 44.1 kHz) is in violet.
+- **Length:** minutes and seconds ("4:41"), with hours from an hour on ("1:44:24"), on shows, discs and tracks alike, right-aligned. Hover a track for its exact length (CD frames on CD audio), a show or disc for its total in seconds.
+- **Names:** one tooltip, the full name in bold and the path under it. The show row says its number of tracks.
+- **Selection:** the status bar adds the length of the selection (each track counted once), flagged when it is over 80 minutes, the capacity of a CD.
 - Columns fit their content after each operation; double-click a separator to fit one by hand.
-- **Compact view** hides Bits, Rate and Ch (Format then reads "FLAC 16/44.1") and tightens the rows.
+- **Compact view** hides Bits, Rate and Ch (Format then gives the resolution of every track) and tightens the rows.
 - **Collapsed view** shows one row per show, its tracks folded: handy with a long list. A show still unfolds with its arrow.
-- **Discs:** a show on several discs (CD1, CD2... folders) has a row before each disc, with its number of tracks and length; clicking it selects the disc.
+- **Discs:** a show on several discs (CD1, CD2... folders) has a row before each disc, with its number of tracks and its length (a subtotal); clicking it selects the disc.
 - **Recording source:** a badge (SBD, AUD, MTX, FM, Pre-FM, DAT) before the show name, from the folder name or the Source/Lineage lines of the info file.
 - **Wave:** a small outline of the loudness of each track (fades, silences, level jumps), drawn once Lossless?, Speed? or a spectrogram has read the file; nothing is decoded just for it.
 - The toolbar sums up the list: shows, files, length and size.
