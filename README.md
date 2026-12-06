@@ -138,7 +138,10 @@ bootleg-toolbox --cli <command> <folders or files...>
 
 ## Building from source
 
-With a stable Rust toolchain (https://rustup.rs) and a C compiler (for LAME):
+With a stable Rust toolchain (https://rustup.rs) and a C compiler (for LAME). The minimum Rust
+version (`rust-version` in `Cargo.toml`) is a stable release of at most about six months ago; it can
+be raised when a dependency update needs it, and the checks on GitHub build with exactly that
+version, so the number is always the real one:
 
 ```
 cargo build --release
