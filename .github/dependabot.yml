@@ -1,17 +1,21 @@
-# Dependabot: weekly update proposals (pull requests), on top of the security updates
-# GitHub opens as soon as a vulnerability is published.
+# Dependabot: monthly update proposals (pull requests), on top of the security updates
+# GitHub opens as soon as a vulnerability is published (those are neither grouped nor delayed).
 version: 2
 updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     # New releases wait a week: a compromised one is usually pulled by then.
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
     groups:
-      # Patch releases together, in one pull request.
+      # Patch releases together, in one pull request. Every minor or major release is a
+      # pull request of its own, to be tested alone. Why not minor with the patches: for a
+      # crate in 0.x, Cargo treats the second number as the breaking one (0.8 -> 0.12 can
+      # break the API or a file format), yet Dependabot calls it "minor". Only the third
+      # number (0.8.1 -> 0.8.2, 1.5.5 -> 1.5.6) is safe to group.
       patches:
         update-types: [patch]
     ignore:
@@ -29,10 +33,13 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     # New releases wait a week: a compromised one is usually pulled by then.
     cooldown:
       default-days: 7
     groups:
+      # Actions are pinned by SHA and versioned 1.x or more: minor and patch together, in
+      # one pull request; a major release (new major tag) is a pull request of its own.
       actions:
         patterns: ["*"]
+        update-types: [minor, patch]
