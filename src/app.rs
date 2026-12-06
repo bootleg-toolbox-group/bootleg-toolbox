@@ -27,7 +27,7 @@ const COMPONENTS: &[(&str, &str, &str)] = &[
     ("Symphonia", "FLAC, MP3, AAC, ALAC and Vorbis decoding; M4A, MP4, MKA, MKV, AIFF and OGG files", "MPL-2.0"),
     ("flacenc", "FLAC encoding", "Apache-2.0"),
     ("ape-decoder", "Monkey's Audio (APE) decoding", "MIT or Apache-2.0"),
-    ("wavicle", "WavPack decoding", "MIT or Apache-2.0"),
+    ("wavicle", "WavPack decoding", "MPL-2.0"),
     ("LAME 3.100", "MP3 encoding (lame.sourceforge.io)", "LGPL"),
     ("mp3lame-encoder", "link to LAME", "LGPL-3.0"),
     ("rayon", "parallel processing", "MIT or Apache-2.0"),
