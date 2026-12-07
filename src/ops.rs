@@ -2831,6 +2831,18 @@ pub fn move_to_trash(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Settings saved by a version that had a key this one no longer knows (the retired "cd_wav") still load:
+    /// the unknown key is ignored and every other setting is kept.
+    #[test]
+    fn unknown_saved_key_is_ignored() {
+        let opt = Options { create_sfv: true, flac_level: 7, mp3_dir: "mp3".into(), ..Options::default() };
+        let saved = ron::to_string(&opt).unwrap();
+        let open = saved.find('(').unwrap() + 1;
+        let with_old_key = format!("{}cd_wav:true,{}", &saved[..open], &saved[open..]);
+        let back: Options = ron::from_str(&with_old_key).expect("an unknown key must not stop the settings loading");
+        assert!(back.create_sfv && back.flac_level == 7 && back.mp3_dir == "mp3");
+    }
+
     /// Correction 27: the sample of a show, from the lengths in the headers.
     #[test]
     fn aac_sample_of_a_show() {
