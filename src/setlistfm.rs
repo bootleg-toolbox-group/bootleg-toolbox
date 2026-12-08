@@ -172,7 +172,7 @@ pub fn find(key: &str, artist: &str, date: &str, cancel: &AtomicBool) -> Result<
     let all = search(key, artist, date, cancel)?;
     let mut shows: Vec<Show> = Vec::new();
     let wanted = simple(artist);
-    for s in all.into_iter().filter(|s| same_name(&s.artist, artist) || simple(&s.artist) == wanted) {
+    for s in all.into_iter().filter(|s| same_name(&s.artist, artist) || simple(&s.artist) == wanted || same_artist(&s.artist, artist)) {
         // The same show entered twice (one setlist the start of the other) counts once, the
         // more complete; an early and a late show at one venue stay two.
         let twice = |o: &Show| o.location() == s.location() && (o.songs.starts_with(&s.songs) || s.songs.starts_with(&o.songs));
@@ -187,21 +187,45 @@ pub fn find(key: &str, artist: &str, date: &str, cancel: &AtomicBool) -> Result<
 
 /// Letters and digits only, without accents: "AC/DC" = "ACDC", "Mötley Crüe" = "Motley Crue".
 fn simple(name: &str) -> String {
-    name.to_lowercase()
-        .chars()
-        .map(|c| match c {
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-            'ç' => 'c',
-            'è' | 'é' | 'ê' | 'ë' => 'e',
-            'ì' | 'í' | 'î' | 'ï' => 'i',
-            'ñ' => 'n',
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => 'o',
-            'ù' | 'ú' | 'û' | 'ü' => 'u',
-            'ý' | 'ÿ' => 'y',
-            c => c,
-        })
-        .filter(|c| c.is_alphanumeric())
-        .collect()
+    name.to_lowercase().chars().map(plain).filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// A lower-case letter without its accent.
+fn plain(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'ç' => 'c',
+        'è' | 'é' | 'ê' | 'ë' => 'e',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'ñ' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' => 'u',
+        'ý' | 'ÿ' => 'y',
+        c => c,
+    }
+}
+
+/// The same band written two ways, as setlist.fm and an info file may: "&", "+" and "and" alike,
+/// "The" in front optional, case, accents, punctuation and spaces aside ("Tom Petty & The
+/// Heartbreakers" = "Tom Petty and the Heartbreakers", "The Who" = "Who", "Motörhead" = "Motorhead").
+/// The other words must all be there, in the same order: "Tom Petty" is not "Tom Petty and the Heartbreakers".
+fn same_artist(a: &str, b: &str) -> bool {
+    fn words(name: &str) -> Vec<String> {
+        let spaced: String = name.to_lowercase().chars().map(plain).map(|c| match c {
+            '&' | '+' => " and ".to_string(),
+            c if c.is_alphanumeric() => c.to_string(),
+            // Apostrophes join ("Guns N' Roses"), other punctuation separates ("Crosby,Stills").
+            '\'' | '’' | '`' => String::new(),
+            _ => " ".to_string(),
+        }).collect();
+        let mut words: Vec<String> = spaced.split_whitespace().map(str::to_string).collect();
+        if words.len() > 1 && words[0] == "the" {
+            words.remove(0);
+        }
+        words
+    }
+    let (a, b) = (words(a), words(b));
+    !a.is_empty() && a == b
 }
 
 /// Every setlist of that day whose artist matches the name, as setlist.fm gives them.
@@ -348,10 +372,11 @@ pub fn is_setlist_file(path: &Path) -> bool {
 /// A setlist file of that show already in the folder ("Artist - YYYY-MM-DD - ....txt",
 /// the artist written in any way: "Guns N' Roses" = "Guns N’ Roses").
 pub fn existing_file(folder: &Path, artist: &str, date: &str) -> Option<PathBuf> {
+    let wanted = artist;
     let (artist, middle) = (simple(artist), format!(" - {} - ", date.trim()));
     std::fs::read_dir(folder).ok()?.flatten().map(|e| e.path()).find(|p| {
         let name = crate::files::file_name(p);
-        p.is_file() && crate::files::ext_lower(p) == "txt" && name.find(&middle).is_some_and(|i| simple(&name[..i]) == artist)
+        p.is_file() && crate::files::ext_lower(p) == "txt" && name.find(&middle).is_some_and(|i| simple(&name[..i]) == artist || same_artist(&name[..i], wanted))
     })
 }
 
@@ -413,12 +438,44 @@ mod tests {
     }
 
     #[test]
+    fn artist_names_written_two_ways() {
+        assert!(same_artist("Tom Petty & The Heartbreakers", "Tom Petty and the Heartbreakers"));
+        assert!(same_artist("Tom Petty + the Heartbreakers", "TOM PETTY AND THE HEARTBREAKERS"));
+        assert!(same_artist("Crosby, Stills & Nash", "Crosby, Stills and Nash"));
+        assert!(same_artist("Crosby Stills  &  Nash", "Crosby, Stills, and Nash"));
+        assert!(same_artist("The Who", "Who"));
+        assert!(same_artist("Who", "the who"));
+        assert!(same_artist("Motörhead", "Motorhead"));
+        assert!(same_artist("MOTÖRHEAD", "motorhead"));
+        assert!(same_artist("Guns N’ Roses", "Guns N' Roses"));
+        // Different bands stay apart.
+        assert!(!same_artist("Tom Petty", "Tom Petty and the Heartbreakers"));
+        assert!(!same_artist("Crosby, Stills & Nash", "Crosby, Stills, Nash & Young"));
+        assert!(!same_artist("The Doors", "The Who"));
+        assert!(!same_artist("", ""));
+    }
+
+    /// The filter of `find`: setlist.fm's spelling of the band is accepted, another band is not.
+    #[test]
+    fn keeps_the_shows_of_the_same_band() {
+        let show = |artist: &str| Show { artist: artist.into(), venue: "Shoreline Amphitheatre".into(), ..Default::default() };
+        let answer = [show("Tom Petty and the Heartbreakers"), show("Tom Petty")];
+        let artist = "Tom Petty & The Heartbreakers";
+        let kept: Vec<&Show> = answer.iter().filter(|s| same_name(&s.artist, artist) || simple(&s.artist) == simple(artist) || same_artist(&s.artist, artist)).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].artist, "Tom Petty and the Heartbreakers");
+    }
+
+    #[test]
     fn finds_the_file_already_there() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("Guns N’ Roses - 1991-05-29 - Deer Creek Music Center, Noblesville, United States.txt"), "x").unwrap();
         assert!(existing_file(tmp.path(), "Guns N' Roses", "1991-05-29").is_some());
         assert!(existing_file(tmp.path(), "Guns N' Roses", "1991-05-30").is_none());
         assert!(existing_file(tmp.path(), "Roses", "1991-05-29").is_none());
+        std::fs::write(tmp.path().join("Tom Petty and the Heartbreakers - 2000-10-28 - Shoreline Amphitheatre, Mountain View, United States.txt"), "x").unwrap();
+        assert!(existing_file(tmp.path(), "Tom Petty & The Heartbreakers", "2000-10-28").is_some());
+        assert!(existing_file(tmp.path(), "Tom Petty", "2000-10-28").is_none());
         let show = Show { artist: "A".into(), date: "2000-01-02".into(), venue: "V".into(), songs: vec!["S".into()], ..Default::default() };
         let path = write(tmp.path(), &show).unwrap().unwrap();
         assert!(is_setlist_file(&path));
