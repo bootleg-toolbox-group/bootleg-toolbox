@@ -101,9 +101,10 @@ run clippy cargo clippy --all-targets -- -D warnings
 
 # --- 2. typos (CI job; exceptions in _typos.toml) ----------------------------------------
 if command -v typos >/dev/null; then
-    # Tracked files only, like the CI checkout (untracked notes are not checked).
-    typos_tracked() { git ls-files -z | xargs -0 typos --force-exclude; }
-    run typos typos_tracked
+    # Tracked files and new files not yet added (what the CI will see once they are
+    # committed); ignored files (.gitignore, .git/info/exclude: private notes) are not checked.
+    typos_files() { git ls-files -z --cached --others --exclude-standard | xargs -0 typos --force-exclude; }
+    run typos typos_files
 else
     skip typos "not installed (CI job 'typos')"
 fi
