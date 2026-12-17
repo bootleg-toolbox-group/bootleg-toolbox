@@ -9,6 +9,7 @@ pub mod encode;
 pub mod encoders;
 pub mod dvd;
 pub mod files;
+pub mod foldertags;
 pub mod fonts;
 pub mod help;
 pub mod integration;

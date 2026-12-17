@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 
 use bootleg_toolbox::files::natural_cmp;
+use bootleg_toolbox::foldertags::{compose, parse, Category, Change, Edit, FolderTagLists, Kind, StateTag};
 use bootleg_toolbox::sbe::{self, SECTOR};
 use bootleg_toolbox::tagging::{find_date, parse_info};
 use proptest::prelude::*;
@@ -98,4 +99,96 @@ fn valid_date(date: &str) -> bool {
     let [y, m, d] = parts[..] else { return false };
     let (Ok(y), Ok(m), Ok(d)) = (y.parse::<u32>(), m.parse::<u32>(), d.parse::<u32>()) else { return false };
     y.to_string().len() == 4 && (1..=12).contains(&m) && (1..=31).contains(&d)
+}
+
+// ---------------------------------------------------------------- folder tags
+
+/// Texts found between brackets at the end of show folders: values of the lists in any case,
+/// aliases, states, MP3 suffixes and unknown groups.
+const GROUPS: [&str; 26] = [
+    "SBD", "sbd", " Sbd ", "AUD", "MTX", "matrix", "Pre-FM", "FM", "IEM", "DAT", "A", "b", "VG+", "ex", "EX+", "LOSSY", "part lossy",
+    "POSSIBLY LOSSY", "MP3 320", "mp3 v0", "24-96", "Remaster", "", "AUD1", "taper", "1h04m34s",
+];
+
+/// A show folder name: a part with any brackets, then groups, glued or not, maybe spaces after.
+fn folder_name() -> impl Strategy<Value = String> {
+    (
+        "[a-zA-Z0-9 .,()\\[\\]é-]{0,24}",
+        prop::collection::vec((prop::sample::select(vec!["", " ", "  "]), prop::sample::select(GROUPS.to_vec())), 0..6),
+        prop::sample::select(vec!["", " "]),
+    )
+        .prop_map(|(base, groups, end)| {
+            let tags: String = groups.iter().map(|(sep, inner)| format!("{sep}[{inner}]")).collect();
+            format!("{base}{tags}{end}")
+        })
+}
+
+fn edit(values: &'static [&'static str]) -> impl Strategy<Value = Edit<String>> {
+    prop_oneof![Just(Edit::Unchanged), Just(Edit::Remove), prop::sample::select(values).prop_map(|v| Edit::Set(v.to_string()))]
+}
+
+/// The changes the interface can ask: values of the lists only (no free typing), any case.
+fn change() -> impl Strategy<Value = Change> {
+    let state = prop_oneof![Just(Edit::Unchanged), Just(Edit::Remove), prop::sample::select(StateTag::ALL.to_vec()).prop_map(Edit::Set)];
+    (edit(&["SBD", "aud", "Matrix", "MTX", "Pre-FM", "IEM", "dat"]), edit(&["A", "d", "VG", "vg++", "EX+"]), state)
+        .prop_map(|(source, quality, state)| Change { source, quality, state })
+}
+
+fn raws(name: &str, lists: &FolderTagLists, keep: impl Fn(&Kind) -> bool) -> Vec<String> {
+    parse(name, lists).groups.into_iter().filter(|g| keep(&g.kind)).map(|g| g.raw()).collect()
+}
+
+proptest! {
+    /// Without a change a name is given back exactly, whatever it holds.
+    #[test]
+    fn folder_tags_no_change_no_rename(name in prop_oneof![folder_name(), "\\PC{0,60}"]) {
+        let lists = FolderTagLists::default();
+        prop_assert_eq!(compose(&parse(&name, &lists), &Change::default(), &lists), name);
+    }
+
+    /// An unknown group is never lost nor moved out of its order, the part before the tags
+    /// never changes, the MP3 suffix stays last, and a changed category holds one tag at most.
+    #[test]
+    fn folder_tags_compose(name in folder_name(), change in change()) {
+        let lists = FolderTagLists::default();
+        let before = parse(&name, &lists);
+        let out = compose(&before, &change, &lists);
+        let after = parse(&out, &lists);
+        prop_assert_eq!(&after.base, &before.base);
+        prop_assert_eq!(raws(&out, &lists, |k| *k == Kind::Unknown), raws(&name, &lists, |k| *k == Kind::Unknown));
+        prop_assert_eq!(raws(&out, &lists, |k| *k == Kind::Mp3), raws(&name, &lists, |k| *k == Kind::Mp3));
+        if out != name && after.groups.iter().any(|g| g.kind == Kind::Mp3) {
+            prop_assert!(after.groups.iter().rev().take_while(|g| g.kind == Kind::Mp3).count() == raws(&out, &lists, |k| *k == Kind::Mp3).len());
+        }
+        let wanted = [
+            (Category::Source, matches!(change.source, Edit::Set(_)), change.source.changes()),
+            (Category::Quality, matches!(change.quality, Edit::Set(_)), change.quality.changes()),
+            (Category::State, matches!(change.state, Edit::Set(_)), change.state.changes()),
+        ];
+        for (category, set, changed) in wanted {
+            if changed {
+                prop_assert_eq!(after.of(category).count(), usize::from(set), "{:?} in {}", category, out);
+            }
+        }
+        if let Edit::Set(state) = change.state {
+            prop_assert_eq!(after.of(Category::State).next().map(|g| g.kind.clone()), Some(Kind::State(state)));
+        }
+    }
+
+    /// The same change twice gives the same name as once.
+    #[test]
+    fn folder_tags_idempotent(name in folder_name(), change in change()) {
+        let lists = FolderTagLists::default();
+        let once = compose(&parse(&name, &lists), &change, &lists);
+        prop_assert_eq!(compose(&parse(&once, &lists), &change, &lists), once);
+    }
+
+    /// Case never changes what a group is.
+    #[test]
+    fn folder_tags_ignore_case(name in folder_name()) {
+        let lists = FolderTagLists::default();
+        let kinds = |n: &str| parse(n, &lists).groups.into_iter().map(|g| g.kind).collect::<Vec<_>>();
+        prop_assert_eq!(kinds(&name.to_uppercase()), kinds(&name));
+        prop_assert_eq!(kinds(&name.to_lowercase()), kinds(&name));
+    }
 }
