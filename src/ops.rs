@@ -2553,39 +2553,51 @@ pub fn setlist_outcome(root: &Path, show: &crate::setlistfm::Show) -> (String, L
     }
 }
 
-/// Rolls back shows of an undo journal run, then keeps in the journal what could not be.
+/// Rolls back shows of an undo journal run (Tag and rename or Folder tags), then keeps in the
+/// journal what could not be.
 fn op_rollback(ctx: &Ctx, run: &Path, which: &[usize]) -> String {
-    let Some(mut batch) = fs::read_to_string(run.join("journal.ron")).ok().and_then(|t| ron::from_str::<crate::undo::Batch>(&t).ok()) else {
+    use crate::folderrename::RolledBack;
+    use crate::undo::Rolled;
+    let Some(batch) = crate::undo::load(run) else {
         return "The undo journal cannot be read.".into();
     };
     ctx.add_total(which.iter().filter_map(|&i| batch.shows.get(i)).map(|s| s.files.len()).sum());
     ctx.rescan.store(true, Ordering::SeqCst);
     let (mut restored, mut shows) = (0, 0);
-    for &i in which {
-        let Some(show) = batch.shows.get(i).filter(|s| !s.rolled_back).cloned() else { continue };
-        if ctx.cancelled() {
-            break;
-        }
-        let out = crate::undo::roll_back(run, &show, &ctx.cancel);
+    let dir = crate::undo::dir();
+    let saved = crate::undo::roll_back_run(dir.as_deref(), run, which, &ctx.cancel, |show, rolled| {
         ctx.advance(show.files.len());
-        for (path, why) in &out.skipped {
-            ctx.log(format!("{}: {} not rolled back: {why}", show.name, rel_posix(path, &show.root)), Level::Error);
-        }
-        // What is left to roll back: the files that could not be (with the checksum files).
-        let left: Vec<crate::undo::FileEntry> = show.files.iter().filter(|f| out.skipped.iter().any(|(p, _)| *p == f.new)).cloned().collect();
-        let entry = &mut batch.shows[i];
-        entry.rolled_back = left.is_empty() && out.skipped.is_empty();
-        entry.files = left;
-        let level = if out.skipped.is_empty() { Level::Ok } else { Level::Warn };
-        let checksums = if out.checksums > 0 { format!(", {} restored", plural(out.checksums, "checksum file", "checksum files")) } else { String::new() };
-        let text = format!("{}: {} given back as they were{checksums}", show.name, plural(out.restored, "file", "files"));
+        let (text, level) = match rolled {
+            Rolled::Files(out) => {
+                for (path, why) in &out.skipped {
+                    ctx.log(format!("{}: {} not rolled back: {why}", show.name, rel_posix(path, &show.root)), Level::Error);
+                }
+                let level = if out.skipped.is_empty() { Level::Ok } else { Level::Warn };
+                let checksums = if out.checksums > 0 { format!(", {} restored", plural(out.checksums, "checksum file", "checksum files")) } else { String::new() };
+                restored += out.restored;
+                (format!("{}: {} given back as they were{checksums}", show.name, plural(out.restored, "file", "files")), level)
+            }
+            Rolled::Folder(RolledBack::Done { checksums, changed }) => {
+                for file in changed {
+                    ctx.log(crate::folderrename::changed_note(&show.name, file), Level::Info);
+                }
+                restored += checksums;
+                let files = if *checksums > 0 { format!(", with {}", plural(*checksums, "checksum file", "checksum files")) } else { String::new() };
+                (format!("{}: folder given back its former name{files}", show.name), Level::Ok)
+            }
+            Rolled::Folder(RolledBack::NeverRenamed) => {
+                (format!("{}: the folder still had its former name (never renamed): nothing to do, taken out of the undo journal", show.name), Level::Info)
+            }
+            Rolled::Folder(RolledBack::NotDone(why)) | Rolled::Refused(why) => (format!("{}: folder not rolled back: {why}", show.name), Level::Error),
+        };
         ctx.status(&show.root, &text, level, "");
         ctx.log(text, level);
-        restored += out.restored;
         shows += 1;
-    }
-    if let Err(e) = crate::undo::save(run, &batch) {
-        ctx.log(format!("Undo journal not updated: {e}"), Level::Error);
+    });
+    match saved {
+        None => return "The undo journal cannot be read.".into(),
+        Some(Err(e)) => ctx.log(format!("Undo journal not updated: {e}"), Level::Error),
+        Some(Ok(())) => {}
     }
     if ctx.cancelled() {
         return "Stopped.".into();

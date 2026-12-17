@@ -1,7 +1,11 @@
-//! Undo journal of "Tag and rename from info file": before a show is changed, what can bring
-//! it back exactly as it was (the FLAC headers, the checksum files, the former names) is kept
-//! in the program's data folder, one folder per run. Rolling back gives the files back
-//! byte for byte, so the checksums and torrents made before are valid again.
+//! Undo journal of "Tag and rename from info file" and of "Folder tags": before a show is
+//! changed, what can bring it back exactly as it was (the FLAC headers, the checksum files, the
+//! former names, the former folder name) is kept in the program's data folder, one folder per
+//! run. Rolling back gives the files back byte for byte, so the checksums and torrents made
+//! before are valid again.
+//!
+//! A Tag and rename run writes `journal.ron`; a Folder tags run writes `folders.ron`, which an
+//! older program does not read (it would put the checksum files back without the folder).
 
 use std::collections::HashMap;
 use std::fs;
@@ -18,7 +22,29 @@ pub const KEEP_DAYS: u64 = 30;
 /// Bytes read at the start of a file to see whether it changed since (the tags are there).
 const STAMP_BYTES: u64 = 1 << 20;
 
-/// One run of "Tag and rename" (the shows of one Apply).
+/// The function that made a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunKind {
+    #[default]
+    TagAndRename,
+    FolderTags,
+}
+
+impl RunKind {
+    fn is_tag_and_rename(&self) -> bool {
+        *self == RunKind::TagAndRename
+    }
+
+    /// The journal file of a run of this kind.
+    pub fn journal(self) -> &'static str {
+        match self {
+            RunKind::TagAndRename => "journal.ron",
+            RunKind::FolderTags => "folders.ron",
+        }
+    }
+}
+
+/// One run of "Tag and rename" or "Folder tags" (the shows of one Apply).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Batch {
     /// Seconds since 1970 (UTC).
@@ -27,6 +53,10 @@ pub struct Batch {
     /// older journals).
     #[serde(default)]
     pub nanos: u32,
+    /// Absent from the journals of Tag and rename, older ones included (written only for
+    /// Folder tags, so that a journal.ron stays as an older program writes it).
+    #[serde(default, skip_serializing_if = "RunKind::is_tag_and_rename")]
+    pub kind: RunKind,
     pub shows: Vec<ShowEntry>,
 }
 
@@ -38,6 +68,43 @@ pub struct ShowEntry {
     /// Checksum files as they were, and the copy that holds them.
     pub checksums: Vec<(PathBuf, String)>,
     pub rolled_back: bool,
+    /// Folder tags: the show folder renamed; `files` then holds its checksum files renamed with
+    /// it, both names inside the renamed folder. Absent from Tag and rename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<FolderEntry>,
+}
+
+/// A show folder renamed by Folder tags: its path before and after.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderEntry {
+    pub old: PathBuf,
+    pub new: PathBuf,
+}
+
+impl ShowEntry {
+    /// Every path the entry names.
+    fn paths(&self) -> impl Iterator<Item = &Path> {
+        let folder = self.folder.iter().flat_map(|f| [f.old.as_path(), f.new.as_path()]);
+        let files = self.files.iter().flat_map(|f| [f.old.as_path(), f.new.as_path()]);
+        std::iter::once(self.root.as_path()).chain(folder).chain(files).chain(self.checksums.iter().map(|(p, _)| p.as_path()))
+    }
+
+    /// The entry with its paths under `old` moved under `new` (a folder renamed since).
+    fn moved(&self, old: &Path, new: &Path) -> ShowEntry {
+        let mv = |p: &Path| match p.strip_prefix(old) {
+            Ok(rest) if rest.as_os_str().is_empty() => new.to_path_buf(),
+            Ok(rest) => new.join(rest),
+            Err(_) => p.to_path_buf(),
+        };
+        ShowEntry {
+            root: mv(&self.root),
+            name: self.name.clone(),
+            files: self.files.iter().map(|f| FileEntry { old: mv(&f.old), new: mv(&f.new), ..f.clone() }).collect(),
+            checksums: self.checksums.iter().map(|(p, b)| (mv(p), b.clone())).collect(),
+            rolled_back: self.rolled_back,
+            folder: self.folder.as_ref().map(|f| FolderEntry { old: mv(&f.old), new: mv(&f.new) }),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -80,15 +147,17 @@ pub fn list() -> Vec<(PathBuf, Batch)> {
     dir().map(|dir| runs_in(&dir)).unwrap_or_default()
 }
 
-fn runs_in(dir: &Path) -> Vec<(PathBuf, Batch)> {
+/// The journal of a run: journal.ron (Tag and rename) or folders.ron (Folder tags).
+pub fn load(run: &Path) -> Option<Batch> {
+    [RunKind::TagAndRename, RunKind::FolderTags].iter().find_map(|kind| ron::from_str(&fs::read_to_string(run.join(kind.journal())).ok()?).ok())
+}
+
+pub(crate) fn runs_in(dir: &Path) -> Vec<(PathBuf, Batch)> {
     let mut runs: Vec<(PathBuf, Batch)> = fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| {
-            let text = fs::read_to_string(e.path().join("journal.ron")).ok()?;
-            Some((e.path(), ron::from_str(&text).ok()?))
-        })
+        .filter_map(|e| Some((e.path(), load(&e.path())?)))
         .filter(|(_, b): &(PathBuf, Batch)| !b.shows.is_empty())
         .collect();
     // The folder name last: two older journals of the same second (no nanoseconds) in a
@@ -113,11 +182,13 @@ pub fn size(run: &Path) -> u64 {
     fs::read_dir(run).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()
 }
 
+/// Writes the journal of a run, in the file of its kind.
 pub fn save(run: &Path, batch: &Batch) -> Result<(), String> {
     let text = ron::ser::to_string_pretty(batch, Default::default()).map_err(|e| e.to_string())?;
-    let tmp = run.join("journal.ron.part");
+    let name = batch.kind.journal();
+    let tmp = run.join(format!("{name}.part"));
     fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, run.join("journal.ron")).map_err(|e| e.to_string())
+    fs::rename(&tmp, run.join(name)).map_err(|e| e.to_string())
 }
 
 /// Time since 1970 (UTC).
@@ -160,12 +231,22 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// A new run, after deleting those older than `KEEP_DAYS`. Without a data folder
-    /// nothing is kept (`active` is false).
+    /// A new run of Tag and rename, after deleting those older than `KEEP_DAYS`. Without a
+    /// data folder nothing is kept (`active` is false).
     pub fn new() -> Recorder {
+        Recorder::in_dir(dir(), RunKind::TagAndRename)
+    }
+
+    /// A new run of Folder tags.
+    pub fn folder_tags() -> Recorder {
+        Recorder::in_dir(dir(), RunKind::FolderTags)
+    }
+
+    /// A new run kept in `dir` (none: nothing can be kept).
+    pub fn in_dir(dir: Option<PathBuf>, kind: RunKind) -> Recorder {
         let since = now();
         let (created, nanos) = (since.as_secs(), since.subsec_nanos());
-        let run = dir().and_then(|dir| {
+        let run = dir.and_then(|dir| {
             for (old, batch) in runs_in(&dir) {
                 if created.saturating_sub(batch.created) > KEEP_DAYS * 86400 {
                     let _ = fs::remove_dir_all(old);
@@ -173,7 +254,40 @@ impl Recorder {
             }
             new_run(&dir, since)
         });
-        Recorder { run, batch: Batch { created, nanos, shows: Vec::new() }, show: None, blobs: 0 }
+        Recorder { run, batch: Batch { created, nanos, kind, shows: Vec::new() }, show: None, blobs: 0 }
+    }
+
+    /// The folder of the run (none when nothing can be kept).
+    pub fn run(&self) -> Option<&Path> {
+        self.run.as_deref()
+    }
+
+    /// Folder tags: writes the entry of a show BEFORE its folder is renamed. An error (no data
+    /// folder, journal not written) means the show must not be renamed.
+    pub fn record(&mut self, entry: ShowEntry) -> Result<(), String> {
+        let run = self.run.as_ref().ok_or("no undo folder")?;
+        self.batch.shows.push(entry);
+        if let Err(e) = save(run, &self.batch) {
+            self.batch.shows.pop();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Folder tags: replaces the last entry (the real state after a failure undone in part).
+    pub fn set_last(&mut self, entry: ShowEntry) -> Result<(), String> {
+        let run = self.run.as_ref().ok_or("no undo folder")?;
+        if let Some(last) = self.batch.shows.last_mut() {
+            *last = entry;
+        }
+        save(run, &self.batch)
+    }
+
+    /// Folder tags: takes the last entry out again (the show was not renamed after all).
+    pub fn drop_last(&mut self) -> Result<(), String> {
+        let run = self.run.as_ref().ok_or("no undo folder")?;
+        self.batch.shows.pop();
+        save(run, &self.batch)
     }
 
     pub fn active(&self) -> bool {
@@ -353,6 +467,109 @@ pub fn roll_back(run: &Path, show: &ShowEntry, cancel: &std::sync::atomic::Atomi
     out
 }
 
+/// The runs after `run`, the oldest first (journal.ron and folders.ron together).
+fn later_runs(dir: Option<&Path>, run: &Path) -> Vec<Batch> {
+    let runs = dir.map(runs_in).unwrap_or_default();
+    match runs.iter().position(|(p, _)| p == run) {
+        Some(i) => runs[..i].iter().rev().map(|(_, b)| b.clone()).collect(),
+        None => Vec::new(),
+    }
+}
+
+/// The entry with its paths where they are now: moved by the folders Folder tags renamed
+/// later (and not rolled back since), in the order they were renamed.
+fn where_now(entry: &ShowEntry, later: &[Batch]) -> ShowEntry {
+    let mut now = entry.clone();
+    for show in later.iter().flat_map(|b| &b.shows).filter(|s| !s.rolled_back) {
+        if let Some(f) = &show.folder {
+            now = now.moved(&f.old, &f.new);
+            // Its checksum files renamed with it.
+            for file in &show.files {
+                now = now.moved(&file.old, &file.new);
+            }
+        }
+    }
+    now
+}
+
+/// A Folder tags entry where it is now, or why it cannot be rolled back yet: a later run, not
+/// rolled back, changed something in its folder (the latest is always rolled back first).
+fn folder_where_now(entry: &ShowEntry, later: &[Batch]) -> Result<ShowEntry, String> {
+    let mut now = entry.clone();
+    for batch in later {
+        for show in batch.shows.iter().filter(|s| !s.rolled_back) {
+            let folder = &now.folder.as_ref().expect("a Folder tags entry").new;
+            if show.paths().any(|p| p.starts_with(folder)) {
+                return Err(match batch.kind {
+                    RunKind::FolderTags => "renamed again by a later Folder tags: roll that one back first",
+                    RunKind::TagAndRename => "changed by a later Tag and rename: roll that one back first",
+                }
+                .into());
+            }
+            if let Some(f) = &show.folder {
+                now = now.moved(&f.old, &f.new);
+            }
+        }
+    }
+    Ok(now)
+}
+
+/// What rolling back one show of a run did.
+#[derive(Debug)]
+pub enum Rolled {
+    /// Tag and rename: the files given back.
+    Files(Outcome),
+    /// Folder tags.
+    Folder(crate::folderrename::RolledBack),
+    /// Folder tags refused: a later run must be rolled back first.
+    Refused(String),
+}
+
+/// Rolls back shows (`which`, their index) of the run `run` of the journal folder `dir`, then
+/// keeps in the journal what could not be. `each` gets every show (its paths where they are
+/// now) with what was done. None: the journal cannot be read; otherwise whether it was saved.
+pub fn roll_back_run(dir: Option<&Path>, run: &Path, which: &[usize], cancel: &std::sync::atomic::AtomicBool, mut each: impl FnMut(&ShowEntry, &Rolled)) -> Option<Result<(), String>> {
+    let mut batch = load(run)?;
+    let later = later_runs(dir, run);
+    let mut never = Vec::new();
+    for &i in which {
+        let Some(show) = batch.shows.get(i).filter(|s| !s.rolled_back).cloned() else { continue };
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        if show.folder.is_some() {
+            let (now, rolled) = match folder_where_now(&show, &later) {
+                Ok(now) => {
+                    let rolled = Rolled::Folder(crate::folderrename::roll_back(&now, cancel));
+                    (now, rolled)
+                }
+                Err(why) => (show.clone(), Rolled::Refused(why)),
+            };
+            match rolled {
+                Rolled::Folder(crate::folderrename::RolledBack::Done { .. }) => batch.shows[i].rolled_back = true,
+                Rolled::Folder(crate::folderrename::RolledBack::NeverRenamed) => never.push(i),
+                _ => {}
+            }
+            each(&now, &rolled);
+            continue;
+        }
+        let now = where_now(&show, &later);
+        let out = roll_back(run, &now, cancel);
+        // What is left to roll back: the files that could not be (with the checksum files),
+        // kept with the paths they were recorded with.
+        let left: Vec<FileEntry> = show.files.iter().zip(&now.files).filter(|(_, n)| out.skipped.iter().any(|(p, _)| *p == n.new)).map(|(f, _)| f.clone()).collect();
+        let entry = &mut batch.shows[i];
+        entry.rolled_back = left.is_empty() && out.skipped.is_empty();
+        entry.files = left;
+        each(&now, &Rolled::Files(out));
+    }
+    // Entries of renames never made: taken out.
+    for i in never.into_iter().rev() {
+        batch.shows.remove(i);
+    }
+    Some(save(run, &batch))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,10 +590,38 @@ mod tests {
         for (name, created, nanos) in [("100-2", 100, 900_000_000), ("100-1", 100, 100_000_000), ("99-3", 99, 999_999_999), ("98-1", 98, 0), ("98-2", 98, 0)] {
             let run = tmp.path().join(name);
             fs::create_dir(&run).unwrap();
-            save(&run, &Batch { created, nanos, shows: vec![show.clone()] }).unwrap();
+            save(&run, &Batch { created, nanos, shows: vec![show.clone()], ..Default::default() }).unwrap();
         }
         let order: Vec<String> = runs_in(tmp.path()).iter().map(|(p, _)| crate::files::file_name(p)).collect();
         assert_eq!(order, ["100-2", "100-1", "99-3", "98-2", "98-1"]);
+    }
+
+    /// A journal.ron written by the program before Folder tags (da2e0c4): read with the same
+    /// values, and written again byte for byte as it was.
+    #[test]
+    fn a_journal_from_before_folder_tags_reads_the_same() {
+        let text = include_str!("../tests/data/journal-before-e4.ron").replace("\r\n", "\n");
+        let batch: Batch = ron::from_str(&text).unwrap();
+        assert_eq!((batch.created, batch.nanos, batch.kind), (1_797_000_000, 123_456_789, RunKind::TagAndRename));
+        assert_eq!(batch.shows.len(), 2);
+        let show = &batch.shows[0];
+        assert_eq!((show.name.as_str(), show.rolled_back, show.folder.as_ref()), ("Artist - 1985-06-12 - Place", false, None));
+        assert_eq!(show.files[0].new, Path::new("/music/Artist - 1985-06-12 - Place/01 Intro.flac"));
+        assert_eq!(show.files[0].after, Some(Stamp { size: 1300, crc: 0xdead_beef }));
+        assert_eq!(show.files[1].after, None);
+        assert_eq!(show.checksums, [(PathBuf::from("/music/Artist - 1985-06-12 - Place/Artist - 1985-06-12 - Place.md5"), "00003.bin".to_string())]);
+        assert!(batch.shows[1].rolled_back && batch.shows[1].files[0].head.is_none());
+        // Line ends brought back to LF: the journal is written with CRLF under Windows, as before.
+        assert_eq!(ron::ser::to_string_pretty(&batch, Default::default()).unwrap().replace("\r\n", "\n"), text);
+        // Saved in journal.ron, found by `load`.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("folder-tags-tests").join(format!("journal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        save(&dir, &batch).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("journal.ron")).unwrap().replace("\r\n", "\n"), text);
+        assert!(!dir.join("folders.ron").exists());
+        assert_eq!(load(&dir).unwrap().shows.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

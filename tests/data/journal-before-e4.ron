@@ -1,0 +1,48 @@
+(
+    created: 1797000000,
+    nanos: 123456789,
+    shows: [
+        (
+            root: "/music/Artist - 1985-06-12 - Place",
+            name: "Artist - 1985-06-12 - Place",
+            files: [
+                (
+                    old: "/music/Artist - 1985-06-12 - Place/d1t01.flac",
+                    new: "/music/Artist - 1985-06-12 - Place/01 Intro.flac",
+                    head: Some("00001.bin"),
+                    size: 1234,
+                    after: Some((
+                        size: 1300,
+                        crc: 3735928559,
+                    )),
+                ),
+                (
+                    old: "/music/Artist - 1985-06-12 - Place/d1t02.flac",
+                    new: "/music/Artist - 1985-06-12 - Place/d1t02.flac",
+                    head: Some("00002.bin"),
+                    size: 5678,
+                    after: None,
+                ),
+            ],
+            checksums: [
+                ("/music/Artist - 1985-06-12 - Place/Artist - 1985-06-12 - Place.md5", "00003.bin"),
+            ],
+            rolled_back: false,
+        ),
+        (
+            root: "/music/Other",
+            name: "Other",
+            files: [
+                (
+                    old: "/music/Other/a.flac",
+                    new: "/music/Other/b.flac",
+                    head: None,
+                    size: 9,
+                    after: None,
+                ),
+            ],
+            checksums: [],
+            rolled_back: true,
+        ),
+    ],
+)
