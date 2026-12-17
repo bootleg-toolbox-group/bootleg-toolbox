@@ -10,8 +10,10 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::report::LossyState;
 
-/// The categories a user sets, in the order chosen in the settings.
+/// The categories a user sets, in the order chosen in the settings. Saved as text ("Source"):
+/// see `tolerant`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
 pub enum Category {
     Source,
     Quality,
@@ -20,27 +22,102 @@ pub enum Category {
 
 impl Category {
     pub const ALL: [Category; 3] = [Category::Source, Category::Quality, Category::State];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Category::Source => "Source",
+            Category::Quality => "Quality",
+            Category::State => "State",
+        }
+    }
 }
 
-/// The quality scale chosen in the settings.
+impl From<Category> for String {
+    fn from(c: Category) -> String {
+        c.name().to_string()
+    }
+}
+
+impl TryFrom<String> for Category {
+    type Error = String;
+    fn try_from(text: String) -> Result<Category, String> {
+        Category::ALL.into_iter().find(|c| c.name() == text).ok_or_else(|| format!("unknown category {text:?}"))
+    }
+}
+
+/// The quality scale chosen in the settings. Saved as text ("Grades"): see `tolerant`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
 pub enum Scale {
-    /// A, B, C, D.
+    /// VG, VG+, VG++, EX, EX+, from the lowest to the highest (the default).
     #[default]
-    Letters,
-    /// VG, VG+, VG++, EX, EX+.
     Grades,
+    /// A, B, C, D, from the best to the least good.
+    Letters,
 }
 
 impl Scale {
-    pub const ALL: [Scale; 2] = [Scale::Letters, Scale::Grades];
+    /// In the order the settings offer them.
+    pub const ALL: [Scale; 2] = [Scale::Grades, Scale::Letters];
 
+    /// Where the scale's list sits in `FolderTagLists::quality` (fixed: saved settings keep it).
     fn index(self) -> usize {
         match self {
             Scale::Letters => 0,
             Scale::Grades => 1,
         }
     }
+
+    fn name(self) -> &'static str {
+        match self {
+            Scale::Grades => "Grades",
+            Scale::Letters => "Letters",
+        }
+    }
+
+    /// The default values, as the settings show the choice.
+    pub fn label(self) -> &'static str {
+        match self {
+            Scale::Grades => "VG, VG+, VG++, EX, EX+",
+            Scale::Letters => "A, B, C, D",
+        }
+    }
+
+    /// The list of this scale is written from the best value down (A first); otherwise from the
+    /// lowest up (VG first). The quality rank reads the list in this direction.
+    pub fn best_first(self) -> bool {
+        self == Scale::Letters
+    }
+
+    fn other(self) -> Scale {
+        match self {
+            Scale::Grades => Scale::Letters,
+            Scale::Letters => Scale::Grades,
+        }
+    }
+}
+
+impl From<Scale> for String {
+    fn from(s: Scale) -> String {
+        s.name().to_string()
+    }
+}
+
+impl TryFrom<String> for Scale {
+    type Error = String;
+    fn try_from(text: String) -> Result<Scale, String> {
+        Scale::ALL.into_iter().find(|s| s.name() == text).ok_or_else(|| format!("unknown quality scale {text:?}"))
+    }
+}
+
+/// The rank of a quality value, for sorting by quality (never by text nor by the order shown):
+/// the values of the scale in use come before those of the other scale (the two are not
+/// compared, Q7), then the higher the rank, the better. Sorting in decreasing order gives the
+/// best first; a name without a quality tag has no rank (None, below every rank).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct QualityRank {
+    pub in_use: bool,
+    pub rank: usize,
 }
 
 /// The state tags: fixed texts of the application, never in the user's lists.
@@ -104,8 +181,13 @@ pub enum ListId {
 pub struct FolderTagLists {
     pub source: Vec<TagValue>,
     pub quality_scale: Scale,
+    /// Letters first, then Grades (`Scale::index`).
     pub quality: [Vec<TagValue>; 2],
     pub order: [Category; 3],
+    /// Set when the saved lists could not be read and the defaults were taken (`tolerant`);
+    /// never saved.
+    #[serde(skip)]
+    pub unreadable: bool,
 }
 
 impl Default for FolderTagLists {
@@ -115,8 +197,22 @@ impl Default for FolderTagLists {
             quality_scale: Scale::default(),
             quality: [default_list(ListId::Quality(Scale::Letters)), default_list(ListId::Quality(Scale::Grades))],
             order: Category::ALL,
+            unreadable: false,
         }
     }
+}
+
+/// Reads the folder tag lists of the saved settings without ever failing on them: lists that
+/// do not read (a wrong type, an unknown scale, edited by hand or written by another version)
+/// give the defaults, marked `unreadable`, and the other settings are read as before. Only RON
+/// that does not parse at all (a bracket left open) still fails the whole settings file.
+///
+/// The value is first read as a generic RON value, then converted: this is why the scale and
+/// the categories are saved as text ("Grades"), since a generic RON value loses the names of
+/// enum variants written as identifiers.
+pub fn tolerant<'de, D: serde::Deserializer<'de>>(d: D) -> Result<FolderTagLists, D::Error> {
+    let value = ron::Value::deserialize(d)?;
+    Ok(value.into_rust::<FolderTagLists>().unwrap_or_else(|_| FolderTagLists { unreadable: true, ..FolderTagLists::default() }))
 }
 
 /// The values a list starts with (and "Reset to defaults" gives back). The Source list
@@ -137,7 +233,7 @@ pub fn default_list(list: ListId) -> Vec<TagValue> {
     }
 }
 
-/// Why a value cannot go into a list.
+/// Why a value cannot go into a list (`message`: the text the settings show).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
     Empty,
@@ -151,6 +247,24 @@ pub enum Refusal {
     Exists(ListId),
     /// No such value in the list.
     NoValue,
+}
+
+impl Refusal {
+    pub fn message(&self) -> String {
+        match self {
+            Refusal::Empty => "Type a value first.".into(),
+            Refusal::TooLong => format!("At most {MAX_VALUE_CHARS} characters."),
+            Refusal::BadChar(c) if c.is_control() => "No control characters.".into(),
+            Refusal::BadChar(c) => format!("\"{c}\" is not allowed (folder names cannot hold \\ / : * ? \" < > | and tags cannot hold [ ])."),
+            Refusal::EndsWithDot => "A value cannot end with a dot.".into(),
+            Refusal::Reserved => "Reserved: the state tags (LOSSY, PART LOSSY, POSSIBLY LOSSY) and MP3 320, MP3 V0 are set by the program.".into(),
+            Refusal::Exists(ListId::Source) => "Already in the Source list (as a value, a former spelling or a removed value).".into(),
+            Refusal::Exists(ListId::Quality(scale)) => {
+                format!("Already in the Quality list {} (as a value, a former spelling or a removed value).", scale.label())
+            }
+            Refusal::NoValue => "This value is no longer in the list.".into(),
+        }
+    }
 }
 
 impl FolderTagLists {
@@ -192,8 +306,7 @@ impl FolderTagLists {
     /// text is looked for (so that hand-edited settings with a text in two lists still give
     /// one answer).
     fn lists_in_order(&self) -> [ListId; 3] {
-        let other = if self.quality_scale == Scale::Letters { Scale::Grades } else { Scale::Letters };
-        [ListId::Source, ListId::Quality(self.quality_scale), ListId::Quality(other)]
+        [ListId::Source, ListId::Quality(self.quality_scale), ListId::Quality(self.quality_scale.other())]
     }
 
     /// The list and value a text answers to (value, alias or removed value; case ignored).
@@ -262,6 +375,24 @@ impl FolderTagLists {
         let value = self.list_mut(list).get_mut(index).ok_or(Refusal::NoValue)?;
         value.retired = true;
         Ok(())
+    }
+
+    /// Offers a removed value again.
+    pub fn restore(&mut self, list: ListId, index: usize) -> Result<(), Refusal> {
+        let value = self.list_mut(list).get_mut(index).ok_or(Refusal::NoValue)?;
+        value.retired = false;
+        Ok(())
+    }
+
+    /// The rank of a quality tag (value, alias or removed value of either scale; case ignored):
+    /// its place in the list of its scale, read in the scale's direction (`Scale::best_first`),
+    /// 1 for the lowest. A value added by the user takes the rank of the place it is moved to;
+    /// a renamed or removed value keeps its place, hence its rank. None: not a quality value.
+    pub fn quality_rank(&self, text: &str) -> Option<QualityRank> {
+        let (ListId::Quality(scale), index) = self.find(text)? else { return None };
+        let len = self.list(ListId::Quality(scale)).len();
+        let rank = if scale.best_first() { len - index } else { index + 1 };
+        Some(QualityRank { in_use: scale == self.quality_scale, rank })
     }
 
     /// Forgets a value for good: names that carry it then hold an unknown tag.
@@ -843,6 +974,128 @@ mod tests {
         // Saved settings missing a field get the default (E3 puts them in the options).
         let read: FolderTagLists = serde_json::from_str(r#"{"quality_scale":"Grades"}"#).unwrap();
         assert_eq!(read, FolderTagLists { quality_scale: Scale::Grades, ..lists() });
+    }
+
+    /// A5.1: the Grades scale by default, lowest first; A, B, C, D the alternative, best first.
+    #[test]
+    fn default_scale_is_grades() {
+        let l = lists();
+        assert_eq!(l.quality_scale, Scale::Grades);
+        assert_eq!(l.offered(l.quality_list()), vec!["VG", "VG+", "VG++", "EX", "EX+"]);
+        assert_eq!(l.offered(ListId::Quality(Scale::Letters)), vec!["A", "B", "C", "D"]);
+        assert_eq!(Scale::ALL, [Scale::Grades, Scale::Letters]);
+        assert!(!Scale::Grades.best_first() && Scale::Letters.best_first());
+    }
+
+    /// A5.3: a removed value is offered again by Restore, at its place, still recognised.
+    #[test]
+    fn restore_a_removed_value() {
+        let mut l = lists();
+        let quality = l.quality_list();
+        l.retire(quality, 1).unwrap();
+        assert_eq!(l.offered(quality), vec!["VG", "VG++", "EX", "EX+"]);
+        assert_eq!(parse("Lieu [vg+]", &l).groups[0].kind, q("VG+"));
+        l.restore(quality, 1).unwrap();
+        assert_eq!(l.offered(quality), vec!["VG", "VG+", "VG++", "EX", "EX+"]);
+        assert_eq!(l, lists());
+        assert_eq!(l.restore(quality, 99), Err(Refusal::NoValue));
+    }
+
+    /// The quality rank: the place in the list of its scale, read in the scale's direction;
+    /// never the alphabetical order nor the order shown.
+    #[test]
+    fn quality_rank() {
+        let mut l = lists();
+        let rank = |l: &FolderTagLists, t: &str| l.quality_rank(t).map(|r| (r.in_use, r.rank));
+        let grades = ["VG", "VG+", "VG++", "EX", "EX+"];
+        for (i, t) in grades.iter().enumerate() {
+            assert_eq!(rank(&l, t), Some((true, i + 1)), "{t}");
+        }
+        for (t, r) in [("A", 4), ("B", 3), ("C", 2), ("D", 1)] {
+            assert_eq!(rank(&l, t), Some((false, r)), "{t}");
+        }
+        // Sorting by rank, best first: not the alphabetical order (which puts EX+ before VG,
+        // and A before D the other way round), and the scale in use first.
+        let mut names = vec!["VG", "EX+", "D", "VG++", "A", "EX", "B", "VG+", "C"];
+        names.sort_by_key(|t| std::cmp::Reverse(l.quality_rank(t)));
+        assert_eq!(names, ["EX+", "EX", "VG++", "VG+", "VG", "A", "B", "C", "D"]);
+        assert!(l.quality_rank("EX+") > l.quality_rank("VG"));
+        assert!(l.quality_rank("vg") > l.quality_rank("A"), "the scale in use comes first, whatever the rank");
+        assert!(l.quality_rank("A") > None, "a name without quality comes last");
+        // Neither a Source nor an unknown text has a rank; case ignored.
+        assert_eq!(rank(&l, "SBD"), None);
+        assert_eq!(rank(&l, "24-96"), None);
+        assert_eq!(rank(&l, " ex+ "), Some((true, 5)));
+        // A value added by the user comes last (above EX+ here), then takes the rank of the
+        // place it is moved to.
+        let quality = l.quality_list();
+        l.add(quality, "NM").unwrap();
+        assert_eq!(rank(&l, "NM"), Some((true, 6)));
+        l.move_value(quality, 5, 3).unwrap();
+        assert_eq!(rank(&l, "NM"), Some((true, 4)));
+        assert_eq!(rank(&l, "EX"), Some((true, 5)));
+        assert_eq!(rank(&l, "EX+"), Some((true, 6)));
+        // Added to the Letters list, a value comes after D: the lowest.
+        l.add(ListId::Quality(Scale::Letters), "E").unwrap();
+        assert_eq!(rank(&l, "E"), Some((false, 1)));
+        assert_eq!(rank(&l, "A"), Some((false, 5)));
+        // Renamed: same place, same rank, for the new text and for the former one (an alias).
+        let i = l.find("VG++").unwrap().1;
+        l.rename(quality, i, "VG2").unwrap();
+        assert_eq!(rank(&l, "VG2"), Some((true, 3)));
+        assert_eq!(rank(&l, "VG++"), Some((true, 3)));
+        // Removed, then restored: the rank is kept all along.
+        l.retire(quality, i).unwrap();
+        assert_eq!(rank(&l, "VG2"), Some((true, 3)));
+        l.restore(quality, i).unwrap();
+        assert_eq!(rank(&l, "VG2"), Some((true, 3)));
+        // Forgotten: no rank; the values above it move down by one.
+        l.forget(quality, i).unwrap();
+        assert_eq!(rank(&l, "VG2"), None);
+        assert_eq!(rank(&l, "NM"), Some((true, 3)));
+        // Another scale chosen: its values come first.
+        l.quality_scale = Scale::Letters;
+        assert_eq!(rank(&l, "A"), Some((true, 5)));
+        assert_eq!(rank(&l, "EX+"), Some((false, 5)));
+    }
+
+    /// The settings save the scale and the categories as text, and read lists that do not
+    /// read as the defaults, marked, without failing (`tolerant`).
+    #[test]
+    fn saved_lists_are_read_tolerantly() {
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default)]
+        struct Saved {
+            other: u8,
+            #[serde(deserialize_with = "tolerant")]
+            folder_tags: FolderTagLists,
+        }
+        let mut l = lists();
+        l.quality_scale = Scale::Letters;
+        l.order = [Category::State, Category::Source, Category::Quality];
+        l.add(ListId::Source, "Webcast").unwrap();
+        l.rename(ListId::Source, 0, "Audience").unwrap();
+        l.retire(ListId::Source, 1).unwrap();
+        l.add(ListId::Quality(Scale::Grades), "NM").unwrap();
+        let written = ron::ser::to_string(&l).unwrap();
+        assert!(written.contains(r#"quality_scale:"Letters""#) && written.contains(r#"order:("State","Source","Quality")"#), "{written}");
+        assert!(!written.contains("unreadable"), "never saved: {written}");
+        let read = |text: &str| ron::from_str::<Saved>(text);
+        let back = read(&format!("(other:7,folder_tags:{written})")).unwrap();
+        assert_eq!((back.other, &back.folder_tags), (7, &l));
+        // A field unknown to this version (written by a later one) is ignored.
+        let later = written.replacen('(', "(colours:[1,2],", 1);
+        assert_eq!(read(&format!("(other:7,folder_tags:{later})")).unwrap().folder_tags, l);
+        // Lists that do not read: defaults, marked; the other settings are read.
+        for bad in ["(quality_scale:\"Stars\")", "(quality_scale:Grades)", "(source:\"SBD\")", "42", "(order:(\"Source\",\"State\"))", "(quality:([],))"] {
+            let back = read(&format!("(other:7,folder_tags:{bad})")).unwrap_or_else(|e| panic!("{bad}: {e}"));
+            assert_eq!(back.other, 7, "{bad}");
+            assert_eq!(back.folder_tags, FolderTagLists { unreadable: true, ..lists() }, "{bad}");
+        }
+        // Missing: the defaults, not marked.
+        assert_eq!(read("(other:7)").unwrap().folder_tags, lists());
+        // RON that does not parse at all still fails the whole file (as for any setting).
+        assert!(read("(other:7,folder_tags:(source:[)").is_err());
     }
 
     /// §2.2 and A6, on raw states.

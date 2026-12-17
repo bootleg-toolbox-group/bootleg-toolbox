@@ -196,6 +196,11 @@ pub struct Options {
     /// After a torrent is made: open the show's .ffp and info file, to copy them into the
     /// upload form.
     pub open_after_torrent: bool,
+    /// Folder tags: the Source and Quality lists, the quality scale, the order of the
+    /// categories. Read on their own (`foldertags::tolerant`): lists that do not read give the
+    /// defaults without losing the other settings.
+    #[serde(deserialize_with = "crate::foldertags::tolerant")]
+    pub folder_tags: crate::foldertags::FolderTagLists,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -277,6 +282,29 @@ impl Options {
     }
 }
 
+/// When the folder tag lists of the settings file `app_ron` could not be read (they go back to
+/// their defaults, `foldertags::tolerant`), the file is copied first, next to it, as
+/// "<name>.folder-tags-unreadable.bak": the lists the user had are not lost when the settings
+/// are saved again. An existing copy is never overwritten (the first one is the one that holds
+/// the lists). Gives the copy's path and whether it was made now (false: an earlier copy kept).
+pub fn backup_unreadable_settings(app_ron: &Path) -> std::io::Result<(PathBuf, bool)> {
+    let name = app_ron.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "app.ron".into());
+    let backup = app_ron.with_file_name(format!("{name}.folder-tags-unreadable.bak"));
+    let mut source = std::fs::File::open(app_ron)?;
+    let mut target = match std::fs::OpenOptions::new().write(true).create_new(true).open(&backup) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok((backup, false)),
+        Err(e) => return Err(e),
+    };
+    let copied = std::io::copy(&mut source, &mut target).and_then(|_| target.sync_all());
+    if let Err(e) = copied {
+        drop(target);
+        let _ = std::fs::remove_file(&backup);
+        return Err(e);
+    }
+    Ok((backup, true))
+}
+
 impl Default for Options {
     fn default() -> Self {
         Options {
@@ -317,6 +345,7 @@ impl Default for Options {
             legacy_cleaned: false,
             check_updates: false,
             setlistfm_key: String::new(),
+            folder_tags: Default::default(),
         }
     }
 }
@@ -2863,6 +2892,148 @@ mod tests {
     }
 
     use super::*;
+
+    /// The settings as eframe keeps them: a RON text per key, read by `eframe::get_value`, the
+    /// function the application calls at startup (which falls back to the defaults, silently,
+    /// when the text does not read: hence the explicit Some below).
+    struct Saved(std::collections::HashMap<String, String>);
+
+    impl eframe::Storage for Saved {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_string(), value);
+        }
+        fn flush(&mut self) {}
+    }
+
+    fn read_settings(options: &str) -> Option<Options> {
+        eframe::get_value(&Saved([("options".to_string(), options.to_string())].into()), "options")
+    }
+
+    /// The settings file of the version before folder tags (written by commit 3ec80a7, every
+    /// field away from its default), as it is on the disk.
+    const SETTINGS_BEFORE_E3: &str = include_str!("../tests/data/settings-before-e3.ron");
+
+    /// What that file holds.
+    fn settings_before_e3() -> Options {
+        Options {
+            create_ffp: false,
+            create_md5: true,
+            create_st5: false,
+            create_sfv: true,
+            overwrite: true,
+            crlf: true,
+            jobs: 63,
+            jobs_auto: Some(false),
+            auto_details: false,
+            aac_check: true,
+            announce_dime: "http://dime.example/announce".into(),
+            announce_ttd: "http://ttd.example/announce".into(),
+            torrent_dir: "/data/torrents".into(),
+            torrent_private: false,
+            torrent_source: false,
+            custom_trackers: vec![CustomTracker { name: "Other".into(), announce: "http://other.example/announce".into() }],
+            theme: ThemeChoice::Dark,
+            accent: Accent::Teal,
+            flac_level: 5,
+            mp3_dir: "/data/mp3".into(),
+            after_flac_trash: false,
+            after_flac_old: false,
+            after_flac_ffp: false,
+            log_open: true,
+            always_on_top: true,
+            shell_integration: true,
+            check_updates: true,
+            setlistfm_key: "not-a-real-key".into(),
+            tag_scheme: crate::tagging::NameScheme::Etree,
+            tag_write: false,
+            tag_rename: false,
+            legacy_cleaned: true,
+            compact: true,
+            collapsed_view: true,
+            hidden_columns: vec!["Wave".into(), "Bits".into()],
+            columns_chosen: true,
+            open_after_torrent: true,
+            folder_tags: Default::default(),
+        }
+    }
+
+    fn fields(o: &Options) -> serde_json::Map<String, serde_json::Value> {
+        match serde_json::to_value(o).unwrap() {
+            serde_json::Value::Object(map) => map,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Settings saved before folder tags are read again exactly: the reading succeeds, every
+    /// former field keeps its value, the folder tags take their defaults.
+    #[test]
+    fn settings_saved_before_folder_tags_are_read_again() {
+        let read = read_settings(SETTINGS_BEFORE_E3).expect("the former settings must read (otherwise everything goes back to the defaults)");
+        assert!(!SETTINGS_BEFORE_E3.contains("folder_tags"));
+        let (read, expected, default) = (fields(&read), fields(&settings_before_e3()), fields(&Options::default()));
+        assert_eq!(read.len(), 38, "37 former fields and folder_tags");
+        for (name, value) in &expected {
+            assert_eq!(read.get(name), Some(value), "{name}");
+            // The file proves something for each field only if it is not the default. The one
+            // exception: CRLF is on by default under Windows, off elsewhere, so no value is away
+            // from its default on both (the file has it on: checked away from it under Linux).
+            if name != "folder_tags" && !(name == "crlf" && cfg!(windows)) {
+                assert_ne!(default.get(name), Some(value), "{name} is at its default in the file");
+            }
+        }
+        assert_eq!(read["folder_tags"], serde_json::to_value(crate::foldertags::FolderTagLists::default()).unwrap());
+    }
+
+    /// Folder tag lists that do not read lose only themselves: the other settings are read, the
+    /// lists take their defaults and are marked (the application then copies the file).
+    #[test]
+    fn unreadable_folder_tags_lose_only_themselves() {
+        let body = SETTINGS_BEFORE_E3.trim_end().strip_suffix(')').unwrap();
+        for bad in ["42", "(quality_scale:\"Stars\")", "(quality_scale:Grades)", "(source:\"SBD\")", "(order:(\"Source\"))"] {
+            let read = read_settings(&format!("{body},folder_tags:{bad})")).unwrap_or_else(|| panic!("{bad}: the other settings must still read"));
+            let mut expected = settings_before_e3();
+            expected.folder_tags.unreadable = true;
+            assert_eq!(fields(&read), fields(&expected), "{bad}");
+            assert!(read.folder_tags.unreadable, "{bad}");
+            assert_eq!(read.folder_tags, crate::foldertags::FolderTagLists { unreadable: true, ..Default::default() }, "{bad}");
+        }
+        // Lists that read are kept, and saved again as they were (never the mark).
+        let mut lists = crate::foldertags::FolderTagLists { quality_scale: crate::foldertags::Scale::Letters, ..Default::default() };
+        lists.add(crate::foldertags::ListId::Source, "Webcast").unwrap();
+        let mut saved = Saved(Default::default());
+        eframe::set_value(&mut saved, "options", &Options { folder_tags: lists.clone(), ..settings_before_e3() });
+        let text = eframe::Storage::get_string(&saved, "options").unwrap();
+        assert!(!text.contains("unreadable"));
+        assert_eq!(read_settings(&text).unwrap().folder_tags, lists);
+        // A text that does not parse at all still fails the whole file: a limit, as for any setting.
+        assert!(read_settings(&format!("{body},folder_tags:(source:[)")).is_none());
+    }
+
+    /// The copy of a settings file whose folder tag lists do not read: made once, next to it,
+    /// never overwritten.
+    #[test]
+    fn unreadable_settings_are_copied_once() {
+        let dir = std::env::temp_dir().join(format!("bt-settings-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.ron");
+        let copy = dir.join("app.ron.folder-tags-unreadable.bak");
+        // No settings file: nothing is made.
+        assert!(backup_unreadable_settings(&file).is_err());
+        assert!(!copy.exists());
+        std::fs::write(&file, "first").unwrap();
+        assert_eq!(backup_unreadable_settings(&file).unwrap(), (copy.clone(), true));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "first", "the settings file is not touched");
+        // Again (the lists still do not read, or again later): the first copy is kept.
+        std::fs::write(&file, "second").unwrap();
+        assert_eq!(backup_unreadable_settings(&file).unwrap(), (copy.clone(), false));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "first");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Found by fuzzing: these bytes, named .m4a, make symphonia 0.5's AAC (ADTS) reader
     /// panic. The file must come out as unreadable, not stop the program.

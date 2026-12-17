@@ -1155,6 +1155,11 @@ pub struct App {
     running: Option<Running>,
     flash: Option<(String, Instant)>,
     settings: Option<Options>,
+    /// Settings > Folder tags > "Edit lists...": works on the Settings draft (kept by OK).
+    edit_lists: Option<EditLists>,
+    /// "Reset to defaults" was clicked in Settings: the note on the kept lists stays shown until
+    /// OK or Cancel.
+    reset_note: bool,
     about: bool,
     /// Help > Keyboard shortcuts and command line.
     help: bool,
@@ -1396,6 +1401,8 @@ impl App {
             running: None,
             flash: None,
             settings: None,
+            edit_lists: None,
+            reset_note: false,
             about: false,
             help: false,
             info_choice: None,
@@ -1453,6 +1460,24 @@ impl App {
             style.visuals.widgets.inactive.fg_stroke.color = Color32::from_gray(25);
         });
         app.apply_theme(&cc.egui_ctx);
+        // Folder tag lists that could not be read went back to their defaults: the settings file
+        // is copied as it is, before anything saves them again.
+        if app.opt.folder_tags.unreadable {
+            let file = eframe::storage_dir("bootleg-toolbox").map(|d| d.join("app.ron"));
+            let text = match file.as_deref().map(ops::backup_unreadable_settings) {
+                Some(Ok((copy, true))) => format!(
+                    "Folder tag lists could not be read from the settings: back to their defaults. The settings file as it was is kept in {}.",
+                    copy.display()
+                ),
+                Some(Ok((copy, false))) => format!(
+                    "Folder tag lists could not be read from the settings: back to their defaults. An earlier copy of the settings file is kept, not replaced: {}.",
+                    copy.display()
+                ),
+                Some(Err(e)) => format!("Folder tag lists could not be read from the settings: back to their defaults (no copy of the settings file could be made: {e})."),
+                None => "Folder tag lists could not be read from the settings: back to their defaults.".into(),
+            };
+            app.log.push((text, Level::Warn));
+        }
         // Once: the entries of the former name go; the menu entry comes back under the new one.
         if !app.opt.legacy_cleaned {
             app.opt.legacy_cleaned = true;
@@ -4886,6 +4911,8 @@ impl App {
                     ui.hyperlink_to("Get a free key", "https://www.setlist.fm/settings/api");
                 });
                 ui.separator();
+                self.folder_tags_settings(ui, &mut draft.folder_tags);
+                ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("Files processed in parallel");
                     let mut auto = draft.jobs_auto != Some(false);
@@ -4965,13 +4992,33 @@ impl App {
                 if ui.button("Cancel").clicked() {
                     cancel = true;
                 }
-                if ui.button("Reset to defaults").clicked() {
-                    // The API key is the user's own, not a setting.
-                    draft = Options { setlistfm_key: draft.setlistfm_key.clone(), ..Options::default() };
+                if ui
+                    .button("Reset to defaults")
+                    .on_hover_text(format!("All the settings back to their defaults, except your setlist.fm API key. {LISTS_KEPT}"))
+                    .clicked()
+                {
+                    // The API key is the user's own, not a setting. The folder tag lists hold the
+                    // user's values, already written in folder names: kept (each list has its own
+                    // reset in Edit lists...); the scale and the order go back to their defaults.
+                    let lists = crate::foldertags::FolderTagLists {
+                        quality_scale: Default::default(),
+                        order: crate::foldertags::Category::ALL,
+                        unreadable: false,
+                        ..draft.folder_tags.clone()
+                    };
+                    draft = Options { setlistfm_key: draft.setlistfm_key.clone(), folder_tags: lists, ..Options::default() };
+                    self.reset_note = true;
                 }
             });
+            if self.reset_note {
+                ui.label(RichText::new(LISTS_KEPT).weak());
+            }
         });
-        cancel |= ctx.input(|i| i.key_pressed(Key::Escape));
+        if self.edit_lists.is_some() {
+            self.edit_lists_window(ctx, &mut draft.folder_tags);
+        } else {
+            cancel |= ctx.input(|i| i.key_pressed(Key::Escape));
+        }
         if save {
             if draft.announce_dime.trim().is_empty() {
                 draft.announce_dime = Tracker::Dime.default_announce().into();
@@ -4992,8 +5039,98 @@ impl App {
             }
             self.opt = draft;
             self.apply_theme(ctx);
+            self.close_settings_extras();
         } else if open && !cancel {
             self.settings = Some(draft);
+        } else {
+            self.close_settings_extras();
+        }
+    }
+
+    /// Settings closed (OK, Cancel, Escape or the window's cross): its secondary window and note go.
+    fn close_settings_extras(&mut self) {
+        self.edit_lists = None;
+        self.reset_note = false;
+    }
+
+    /// The "Folder tags" section of the Settings (plan §6.6): the quality scale, the order of the
+    /// categories in a name, and the lists (a window of their own).
+    fn folder_tags_settings(&mut self, ui: &mut egui::Ui, lists: &mut crate::foldertags::FolderTagLists) {
+        use crate::foldertags::Scale;
+        ui.heading("Folder tags");
+        ui.label(RichText::new("Tags at the end of a show folder's name, such as [SBD] [EX] [LOSSY].").weak());
+        ui.horizontal(|ui| {
+            ui.label("Quality scale");
+            for scale in Scale::ALL {
+                ui.radio_value(&mut lists.quality_scale, scale, scale.label());
+            }
+        })
+        .response
+        .on_hover_text("The quality values offered. Tags of the other scale already in folder names are still recognised.");
+        // A broken order (settings edited by hand) is shown, and saved, as the default one.
+        lists.order = lists.order();
+        ui.label("Order of the tags in a name");
+        let mut swap = None;
+        for (i, category) in lists.order.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                ui.label(format!("{}. {}", i + 1, category.name()));
+                if ui.add_enabled(i > 0, egui::Button::new("↑").small()).on_hover_text("Earlier in the name").clicked() {
+                    swap = Some((i, i - 1));
+                }
+                if ui.add_enabled(i < 2, egui::Button::new("↓").small()).on_hover_text("Later in the name").clicked() {
+                    swap = Some((i, i + 1));
+                }
+            });
+        }
+        if let Some((a, b)) = swap {
+            lists.order.swap(a, b);
+        }
+        if ui
+            .button("Edit lists...")
+            .on_hover_text("The Source and Quality values offered: add, rename, reorder, remove, restore or forget them.")
+            .clicked()
+        {
+            self.edit_lists = Some(EditLists::default());
+        }
+    }
+
+    /// "Edit lists...": the Source list and the Quality list of the scale chosen in the draft.
+    /// Every change goes into the Settings draft: OK keeps them, Cancel drops them. Escape closes
+    /// this window only (or first leaves a rename or a "Forget" question).
+    fn edit_lists_window(&mut self, ctx: &egui::Context, lists: &mut crate::foldertags::FolderTagLists) {
+        use crate::foldertags::ListId;
+        let Some(mut state) = self.edit_lists.take() else { return };
+        let mut open = true;
+        let mut close = false;
+        let room = (ctx.screen_rect().height() - 160.0).max(120.0);
+        egui::Window::new("Folder tag lists")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(room).auto_shrink([true, true]).show(ui, |ui| {
+                    edit_list(ui, &mut state, lists, ListId::Source);
+                    ui.separator();
+                    edit_list(ui, &mut state, lists, lists.quality_list());
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    close |= ui.button("Close").clicked();
+                    ui.label(RichText::new("The changes are kept when you press OK in the Settings.").weak());
+                });
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if state.renaming.is_some() || state.forgetting.is_some() {
+                state.renaming = None;
+                state.forgetting = None;
+            } else {
+                close = true;
+            }
+        }
+        if open && !close {
+            self.edit_lists = Some(state);
         }
     }
 
@@ -6155,6 +6292,183 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "options", &self.opt);
+    }
+}
+
+/// Shown by the Settings' "Reset to defaults".
+const LISTS_KEPT: &str = "Folder tag lists are kept; reset them in Edit lists...";
+
+/// The state of the "Edit lists..." window (the lists themselves are in the Settings draft).
+#[derive(Default)]
+struct EditLists {
+    /// The text typed to add a value, per list (Source, Quality).
+    adding: [String; 2],
+    /// The last refusal or note, per list.
+    message: [Option<String>; 2],
+    /// The value being renamed and the text typed.
+    renaming: Option<(crate::foldertags::ListId, usize, String)>,
+    /// The value whose "Forget" waits for its confirmation.
+    forgetting: Option<(crate::foldertags::ListId, usize)>,
+}
+
+/// One list of "Edit lists...": its values (removed ones and former spellings in grey) with
+/// their actions, a field to add a value, and "Reset to defaults".
+fn edit_list(ui: &mut egui::Ui, state: &mut EditLists, lists: &mut crate::foldertags::FolderTagLists, list: crate::foldertags::ListId) {
+    use crate::foldertags::ListId;
+    enum Action {
+        Move(usize, usize),
+        Rename(usize),
+        RenameDone,
+        Retire(usize),
+        Restore(usize),
+        Forget(usize),
+        ForgetDone(usize),
+    }
+    let slot = usize::from(list != ListId::Source);
+    match list {
+        ListId::Source => {
+            ui.heading("Source");
+        }
+        ListId::Quality(scale) => {
+            ui.heading(format!("Quality ({})", scale.label()));
+            let direction = if scale.best_first() { "Best first" } else { "Lowest first" };
+            ui.label(RichText::new(format!("{direction}: the order of this list is the order of quality.")).weak());
+        }
+    }
+    let mut action = None;
+    let values = lists.list(list).clone();
+    let len = values.len();
+    egui::Grid::new(("folder_tag_list", slot)).num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+        for (i, value) in values.iter().enumerate() {
+            let renaming = matches!(&state.renaming, Some((l, at, _)) if *l == list && *at == i);
+            if renaming {
+                if let Some((_, _, text)) = state.renaming.as_mut() {
+                    let field = ui.add(egui::TextEdit::singleline(text).desired_width(160.0));
+                    if field.lost_focus() && ui.input(|inp| inp.key_pressed(Key::Enter)) {
+                        action = Some(Action::RenameDone);
+                    }
+                }
+            } else {
+                let mut text = RichText::new(format!("[{}]", value.text));
+                if value.retired {
+                    text = text.weak();
+                }
+                let label = ui.label(text);
+                let mut tip = Vec::new();
+                if value.retired {
+                    tip.push("Removed: no longer offered, still recognised in folder names.".to_string());
+                }
+                if !value.aliases.is_empty() {
+                    tip.push(format!("Former spellings, still recognised: {}", value.aliases.join(", ")));
+                }
+                if !tip.is_empty() {
+                    label.on_hover_text(tip.join("\n"));
+                }
+            }
+            ui.horizontal(|ui| {
+                if renaming {
+                    if ui.button("OK").clicked() {
+                        action = Some(Action::RenameDone);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        state.renaming = None;
+                    }
+                    return;
+                }
+                if state.forgetting == Some((list, i)) {
+                    ui.label(colored(format!("Forget [{}] for good? Folder names that carry it will show it as an unknown tag.", value.text), Level::Warn));
+                    if ui.button("Forget").clicked() {
+                        action = Some(Action::ForgetDone(i));
+                    }
+                    if ui.button("Keep").clicked() {
+                        state.forgetting = None;
+                    }
+                    return;
+                }
+                if ui.add_enabled(i > 0, egui::Button::new("↑").small()).on_hover_text("Move up").clicked() {
+                    action = Some(Action::Move(i, i - 1));
+                }
+                if ui.add_enabled(i + 1 < len, egui::Button::new("↓").small()).on_hover_text("Move down").clicked() {
+                    action = Some(Action::Move(i, i + 1));
+                }
+                if ui.small_button("Rename...").on_hover_text("The former spelling stays recognised in folder names").clicked() {
+                    action = Some(Action::Rename(i));
+                }
+                if value.retired {
+                    if ui.small_button("Restore").on_hover_text("Offer this value again").clicked() {
+                        action = Some(Action::Restore(i));
+                    }
+                } else if ui.small_button("Remove").on_hover_text("No longer offered; still recognised in folder names").clicked() {
+                    action = Some(Action::Retire(i));
+                }
+                if ui.small_button("Forget...").on_hover_text("Removes the value for good: folder names that carry it will show an unknown tag").clicked() {
+                    action = Some(Action::Forget(i));
+                }
+                if !value.aliases.is_empty() {
+                    ui.label(RichText::new(format!("also read: {}", value.aliases.join(", "))).weak());
+                }
+                if value.retired {
+                    ui.label(RichText::new("removed").weak());
+                }
+            });
+            ui.end_row();
+        }
+    });
+    let acted = action.is_some();
+    let done = match action {
+        None => Ok(()),
+        Some(Action::Move(from, to)) => lists.move_value(list, from, to),
+        Some(Action::Rename(i)) => {
+            state.forgetting = None;
+            state.renaming = Some((list, i, values[i].text.clone()));
+            Ok(())
+        }
+        Some(Action::RenameDone) => match state.renaming.take() {
+            Some((l, i, text)) => lists.rename(l, i, &text).inspect_err(|_| state.renaming = Some((l, i, text.clone()))),
+            None => Ok(()),
+        },
+        Some(Action::Retire(i)) => lists.retire(list, i),
+        Some(Action::Restore(i)) => lists.restore(list, i),
+        Some(Action::Forget(i)) => {
+            state.renaming = None;
+            state.forgetting = Some((list, i));
+            Ok(())
+        }
+        Some(Action::ForgetDone(i)) => {
+            state.forgetting = None;
+            lists.forget(list, i)
+        }
+    };
+    state.message[slot] = match done {
+        Ok(()) if acted => None,
+        Ok(()) => state.message[slot].take(),
+        Err(refusal) => Some(refusal.message()),
+    };
+    ui.horizontal(|ui| {
+        let field = ui.add(egui::TextEdit::singleline(&mut state.adding[slot]).hint_text("New value").desired_width(160.0));
+        let enter = field.lost_focus() && ui.input(|inp| inp.key_pressed(Key::Enter));
+        if ui.button("Add to the list").clicked() || enter {
+            state.message[slot] = match lists.add(list, &state.adding[slot]) {
+                Ok(()) => {
+                    state.adding[slot].clear();
+                    None
+                }
+                Err(refusal) => Some(refusal.message()),
+            };
+        }
+        if ui
+            .button("Reset to defaults")
+            .on_hover_text("This list back to the values the program starts with: the values you added, renamed or removed in it are lost.")
+            .clicked()
+        {
+            lists.reset(list);
+            state.renaming = None;
+            state.forgetting = None;
+            state.message[slot] = None;
+        }
+    });
+    if let Some(message) = &state.message[slot] {
+        ui.label(colored(message.clone(), Level::Warn));
     }
 }
 
