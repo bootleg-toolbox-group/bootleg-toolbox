@@ -344,6 +344,7 @@ pub fn track_verdict(title: String, f: &SpeedFacts) -> SpeedVerdict {
         speed: gauge,
         evidence: Vec::new(),
         confidence: None,
+        lossy: crate::report::LossyState::NoVerdict,
     };
     SpeedVerdict { label, level, sentence, report }
 }
@@ -498,6 +499,7 @@ pub fn show_verdict(title: String, tracks: &[(String, SpeedFacts, String, Level,
         speed: gauge,
         evidence: Vec::new(),
         confidence: None,
+        lossy: crate::report::LossyState::NoVerdict,
     };
     SpeedVerdict { label, level, sentence, report }
 }

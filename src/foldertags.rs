@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::report::LossyState;
+
 /// The categories a user sets, in the order chosen in the settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Category {
@@ -550,6 +552,35 @@ pub fn check_name(name: &str, windows: bool) -> NameCheck {
     }
 }
 
+/// The state proposed for a show from the raw final Lossless? states of its audio tracks
+/// (videos and DVD titles left out by the caller), never from the labels (§2.2, A6):
+/// - a track without a verdict: nothing (Lossless? first, on the whole show);
+/// - silent tracks are not counted; nothing but silence: nothing;
+/// - every counted track lossy by its format (an MP3 show): nothing, the format says it;
+/// - every counted track lossy on the whole file (by its format counted too): LOSSY;
+/// - otherwise one lossy track at least, whole or by a part: PART LOSSY;
+/// - otherwise more than half of the tracks "Lossy?": POSSIBLY LOSSY (offered unticked);
+/// - otherwise nothing (Unclear proves nothing).
+pub fn propose_state(tracks: &[LossyState]) -> Option<StateTag> {
+    if tracks.contains(&LossyState::NoVerdict) {
+        return None;
+    }
+    let counted: Vec<LossyState> = tracks.iter().copied().filter(|s| *s != LossyState::Silent).collect();
+    if counted.is_empty() || counted.iter().all(|s| *s == LossyState::LossyFormat) {
+        return None;
+    }
+    let whole = |s: &LossyState| matches!(s, LossyState::Lossy | LossyState::LossyFormat);
+    if counted.iter().all(whole) {
+        Some(StateTag::Lossy)
+    } else if counted.iter().any(|s| whole(s) || *s == LossyState::LossyPart) {
+        Some(StateTag::PartLossy)
+    } else if 2 * counted.iter().filter(|s| **s == LossyState::Doubt).count() > counted.len() {
+        Some(StateTag::PossiblyLossy)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -812,5 +843,42 @@ mod tests {
         // Saved settings missing a field get the default (E3 puts them in the options).
         let read: FolderTagLists = serde_json::from_str(r#"{"quality_scale":"Grades"}"#).unwrap();
         assert_eq!(read, FolderTagLists { quality_scale: Scale::Grades, ..lists() });
+    }
+
+    /// §2.2 and A6, on raw states.
+    #[test]
+    fn proposed_state() {
+        use LossyState::*;
+        let cases: Vec<(&[LossyState], Option<StateTag>)> = vec![
+            (&[Lossy, Lossy, Lossy], Some(StateTag::Lossy)),
+            (&[Lossy, Lossless, Lossless], Some(StateTag::PartLossy)),
+            (&[LossyPart, Lossless], Some(StateTag::PartLossy)),
+            // Q1: parts only, or parts and whole files: never LOSSY.
+            (&[LossyPart, LossyPart], Some(StateTag::PartLossy)),
+            (&[Lossy, LossyPart], Some(StateTag::PartLossy)),
+            // A proof wins over doubts.
+            (&[Lossy, Doubt, Doubt, Doubt], Some(StateTag::PartLossy)),
+            // More than half "Lossy?": exactly half is not enough.
+            (&[Doubt, Doubt, Lossless], Some(StateTag::PossiblyLossy)),
+            (&[Doubt, Doubt, Lossless, Lossless], None),
+            (&[Doubt, Doubt, Unclear, Lossless], None),
+            // Unclear proves nothing.
+            (&[Unclear, Unclear], None),
+            (&[Lossless, Lossless], None),
+            // A track without a verdict: nothing, even with proofs.
+            (&[Lossy, NoVerdict], None),
+            (&[], None),
+            // Silence is not counted.
+            (&[Lossy, Silent, Lossy], Some(StateTag::Lossy)),
+            (&[Doubt, Silent, Silent, Lossless, Doubt], Some(StateTag::PossiblyLossy)),
+            (&[Silent, Silent], None),
+            // A6: an MP3 show: nothing; FLAC + one MP3: PART LOSSY; transcoded FLAC + MP3: LOSSY.
+            (&[LossyFormat, LossyFormat, Silent], None),
+            (&[Lossless, Lossless, LossyFormat], Some(StateTag::PartLossy)),
+            (&[Lossy, Lossy, LossyFormat], Some(StateTag::Lossy)),
+        ];
+        for (tracks, expected) in cases {
+            assert_eq!(propose_state(tracks), expected, "{tracks:?}");
+        }
     }
 }

@@ -150,6 +150,7 @@ pub fn analyse(path: &Path, info: &AudioInfo, aac: bool, sample: bool, cancel: &
     if info.lossy() {
         let name = info.name();
         verdict.track = Some(crate::decision::TrackDecision::lossy_format());
+        verdict.report.lossy = crate::report::LossyState::LossyFormat;
         verdict.label = format!("Lossy ({name})");
         verdict.level = Level::Error;
         // The measured figures only ("cut 12.6 kHz, holes 4 dB"): the analysis's own doubts
@@ -268,6 +269,7 @@ pub fn by_format(path: &Path, info: &AudioInfo) -> Verdict {
              its spectrum shows. {measured}"
         )],
         confidence: Some(crate::report::Confidence::High),
+        lossy: crate::report::LossyState::LossyFormat,
         ..Default::default()
     };
     verdict
@@ -1651,6 +1653,8 @@ pub(crate) fn build_report(title: String, verdict: &Verdict, f: &Judged) -> Repo
         speed: None,
         evidence: Vec::new(),
         confidence: None,
+        // Set by `decision::decide` for a file's verdict; none for the others.
+        lossy: crate::report::LossyState::NoVerdict,
     }
 }
 

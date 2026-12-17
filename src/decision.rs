@@ -10,7 +10,7 @@ use crate::lossless::{
     LIKELY_LOSSLESS, LOCK_EDGES, LOSSLESS_NO_HIRES, LOSSLESS_PADDED, TREBLE_LIKELY, TREBLE_PLAIN, TREBLE_UNCLEAR,
 };
 use crate::ops::Level;
-use crate::report::{Confidence, Evidence, Family, Side, Strength};
+use crate::report::{Confidence, Evidence, Family, LossyState, Side, Strength};
 
 /// A lowpass seen through the noise: where the music stops above its own steady floor.
 #[derive(Clone, Copy, Debug)]
@@ -1174,6 +1174,7 @@ pub(crate) fn decide(path: &Path, f: &Facts, aac_check: bool) -> Verdict {
             level: verdict.level,
             sentence: verdict.sentence.clone(),
             reasoning: vec!["Every sample is zero: there is no audio to analyse.".into()],
+            lossy: LossyState::Silent,
             ..Default::default()
         };
         if std::env::var_os("BT_FACTS").is_some() {
@@ -1212,8 +1213,10 @@ pub(crate) fn decide(path: &Path, f: &Facts, aac_check: bool) -> Verdict {
             report.evidence.splice(0..0, p.evidence);
             report.confidence = Some(p.state.confidence());
             track.state = p.state;
+            track.part = true;
         }
     }
+    report.lossy = track.lossy_state();
     verdict.report = report;
     verdict.track = Some(track);
     if !f.segments.is_empty() {
@@ -1555,6 +1558,11 @@ pub(crate) struct TrackDecision {
     /// The MP3 grid of the track when it is found or a candidate, to follow it from one track of
     /// the show to the next.
     pub(crate) grid: Option<Grid>,
+    /// The state comes from a part of the file ("Lossy part", "Lossy? part"); cleared when the
+    /// show's verdict writes the track again. Read by `lossy_state` only.
+    pub(crate) part: bool,
+    /// A file lossy by its format. Read by `lossy_state` only.
+    pub(crate) by_format: bool,
 }
 
 /// An MP3 grid of one track: where its granules start, how long the track is, and whether the
@@ -1569,7 +1577,7 @@ pub(crate) struct Grid {
 impl TrackDecision {
     /// A file lossy by its format (an MP3 in the show).
     pub(crate) fn lossy_format() -> TrackDecision {
-        TrackDecision { state: State::R, cutoff: None, deep_holes: false, hiss: false, capped: false, uniform: false, grid: None }
+        TrackDecision { state: State::R, cutoff: None, deep_holes: false, hiss: false, capped: false, uniform: false, grid: None, part: false, by_format: true }
     }
 
     fn of(class: &Class, found: &[Finding], f: &Facts) -> TrackDecision {
@@ -1582,6 +1590,20 @@ impl TrackDecision {
             capped: has("T1") || has("T3") || has("T4"),
             uniform: has("C4"),
             grid: f.mp3_trace.filter(|t| t.found() || is_candidate(t)).map(|t| Grid { offset: t.offset, samples: f.samples, found: t.found() }),
+            part: false,
+            by_format: false,
+        }
+    }
+
+    /// The raw state of this decision, for the folder tags.
+    pub(crate) fn lossy_state(&self) -> LossyState {
+        match self.state {
+            _ if self.by_format => LossyState::LossyFormat,
+            State::R if self.part => LossyState::LossyPart,
+            State::R => LossyState::Lossy,
+            State::O => LossyState::Doubt,
+            State::U(_) => LossyState::Unclear,
+            State::L1 | State::L2 => LossyState::Lossless,
         }
     }
 
@@ -1608,6 +1630,8 @@ impl TrackResult {
     fn set(&mut self, state: State, label: String, level: Level, sentence: String) {
         if let Some(d) = self.decision.as_mut() {
             d.state = state;
+            d.part = false;
+            self.report.lossy = d.lossy_state();
         }
         self.report.label = label.clone();
         self.report.level = level;
@@ -2530,7 +2554,7 @@ mod tests {
             level,
             sentence: "As measured".into(),
             report: Report::default(),
-            decision: Some(TrackDecision { state, cutoff, deep_holes, hiss, capped, uniform: false, grid: None }),
+            decision: Some(TrackDecision { state, cutoff, deep_holes, hiss, capped, uniform: false, grid: None, part: false, by_format: false }),
             changed: false,
         }
     }
@@ -2852,6 +2876,42 @@ mod tests {
         assert_eq!(v.level, Level::Warn);
         assert_eq!(v.track.map(|t| t.state), Some(State::O));
         assert_eq!(v.report.confidence, Some(Confidence::Medium));
+    }
+
+    /// The raw state sent with a verdict (folder tags, E2): "Lossy" and "Lossy part" apart, the
+    /// "?" forms both a doubt (the part flag still tells them apart inside), silence and a lossy
+    /// format on their own; the show's verdict writing a track again drops the part.
+    #[test]
+    fn raw_state_tells_whole_and_part_apart() {
+        let raw = |v: &Verdict| (v.report.lossy, v.track.map(|t| t.part));
+        let whole = decide(Path::new("w.flac"), &part_facts(Some(found_grid())), false);
+        assert!(whole.label.starts_with("Lossy") && !whole.label.contains("part") && !whole.label.contains('?'), "{}", whole.label);
+        assert_eq!(raw(&whole), (LossyState::Lossy, Some(false)));
+        let part = decide(Path::new("a.flac"), &spliced(part_facts(Some(found_grid())), 5, 10.0, true, None), false);
+        assert_eq!(part.label, "Lossy part 00:40–01:10");
+        assert_eq!(raw(&part), (LossyState::LossyPart, Some(true)));
+        let doubt = verdict(&cut(17000.0, 3.0, 0.0, 0.0));
+        assert_eq!(doubt.label, "Lossy? 17.0 kHz");
+        assert_eq!(raw(&doubt), (LossyState::Doubt, Some(false)));
+        let pair = Facts { cutoff: Some(13500.0), holes: Some(16.0), above_floor: Some(1.0), ..part_facts(None) };
+        let doubt_part = decide(Path::new("a.flac"), &spliced(pair, 4, 10.0, true, None), false);
+        assert_eq!(doubt_part.label, "Lossy? part 00:40–01:10");
+        assert_eq!(raw(&doubt_part), (LossyState::Doubt, Some(true)));
+        let silent = decide(Path::new("s.flac"), &Facts { rate: 44100.0, frames: 0, ..Default::default() }, false);
+        assert_eq!((silent.label.as_str(), raw(&silent)), ("Silent", (LossyState::Silent, None)));
+        assert_eq!(TrackDecision::lossy_format().lossy_state(), LossyState::LossyFormat);
+        let clean = verdict(&Facts { rate: 44100.0, frames: 100, hf: Some(-30.0), ..Default::default() });
+        assert!(matches!(clean.report.lossy, LossyState::Lossless | LossyState::Unclear), "{} {:?}", clean.label, clean.report.lossy);
+        // The show's verdict writes the part track again with a whole-file label: Lossy, no part.
+        let mut t = TrackResult { name: "a.flac".into(), label: part.label.clone(), level: part.level, sentence: part.sentence.clone(), report: part.report.clone(), decision: part.track, changed: false };
+        t.set(State::R, "Lossy (MP3 traces)".into(), Level::Error, String::new());
+        assert_eq!((t.report.lossy, t.decision.map(|d| d.part)), (LossyState::Lossy, Some(false)));
+        t.set(State::U(Reason::Show), "Unclear".into(), Level::Info, String::new());
+        assert_eq!(t.report.lossy, LossyState::Unclear);
+        // A file lossy by its format stays so whatever the show's verdict writes.
+        let mut mp3 = TrackResult { decision: Some(TrackDecision::lossy_format()), ..t };
+        mp3.set(State::R, "Lossy (MP3 traces)".into(), Level::Error, String::new());
+        assert_eq!(mp3.report.lossy, LossyState::LossyFormat);
     }
 
     #[test]

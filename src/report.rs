@@ -25,6 +25,31 @@ pub struct Report {
     pub evidence: Vec<Evidence>,
     /// How sure the verdict is (Lossless? of a file).
     pub confidence: Option<Confidence>,
+    /// The raw state of a file's final Lossless? verdict (after its show's verdict), for the
+    /// folder tags: counted on these values, never on the labels. `NoVerdict` elsewhere.
+    pub lossy: LossyState,
+}
+
+/// The raw state of a file's final Lossless? verdict.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LossyState {
+    /// Lossy on the whole file ("Lossy", "Lossy (MP3 traces)"...): red.
+    Lossy,
+    /// Lossy by a part of the file only ("Lossy part mm:ss–mm:ss"): red.
+    LossyPart,
+    /// A file lossy by its format (MP3, MP2, AAC, Opus, Vorbis; AC-3, DTS not decoded).
+    LossyFormat,
+    /// "Lossy? ..." and "Lossy? part ...": orange.
+    Doubt,
+    /// "Unclear".
+    Unclear,
+    /// "Lossless", "Likely lossless", "FM broadcast"...: green.
+    Lossless,
+    /// Digital silence only: not counted, as in the show's verdict.
+    Silent,
+    /// No verdict (a file that could not be read, or not a Lossless? report).
+    #[default]
+    NoVerdict,
 }
 
 /// One clue of a verdict: its family, the side it takes and how much it weighs.
