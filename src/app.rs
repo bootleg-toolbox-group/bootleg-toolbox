@@ -1240,6 +1240,38 @@ enum PlotState {
     Failed(String),
 }
 
+/// A task's result on a row (Result column), which glows for a moment.
+fn put_status(
+    running: &mut Running,
+    fresh: &mut HashMap<PathBuf, Instant>,
+    checked: &mut HashMap<PathBuf, [Option<Level>; 2]>,
+    status: &mut HashMap<PathBuf, (String, Level, String)>,
+    path: PathBuf,
+    result: (String, Level, String),
+) {
+    running.updated.insert(path.clone());
+    running.done_files.insert(path.clone());
+    if !running.quiet {
+        fresh.insert(path.clone(), Instant::now());
+    }
+    if let Some(slot) = ["Verify checksums", "Decode test"].iter().position(|t| *t == running.name) {
+        checked.entry(path.clone()).or_default()[slot] = Some(result.1);
+    }
+    status.insert(path, result);
+}
+
+/// Where a result of Folder tags on a show folder goes: the rows of the shows for which
+/// `folderrename::target_folder` gives that folder (Concert for Concert/AUDIO), else the
+/// folder itself.
+fn folder_rows(shows: &[Show], folder: PathBuf) -> Vec<PathBuf> {
+    let rows: Vec<PathBuf> = shows
+        .iter()
+        .filter(|s| s.root.starts_with(&folder) && crate::folderrename::target_folder(&s.root) == folder)
+        .map(|s| s.root.clone())
+        .collect();
+    if rows.is_empty() { vec![folder] } else { rows }
+}
+
 /// A show folder renamed: every path at or under `old` goes under `new` (`App::moved`).
 struct Move<'a> {
     old: &'a Path,
@@ -2402,15 +2434,12 @@ impl App {
                         self.log.push((text, level));
                     }
                     Msg::Status { path, text, level, tooltip } => {
-                        running.updated.insert(path.clone());
-                        running.done_files.insert(path.clone());
-                        if !running.quiet {
-                            self.fresh.insert(path.clone(), Instant::now());
+                        put_status(running, &mut self.fresh, &mut self.checked, &mut self.status, path, (text, level, tooltip));
+                    }
+                    Msg::FolderStatus { folder, text, level } => {
+                        for path in folder_rows(&self.shows, folder) {
+                            put_status(running, &mut self.fresh, &mut self.checked, &mut self.status, path, (text.clone(), level, String::new()));
                         }
-                        if let Some(slot) = ["Verify checksums", "Decode test"].iter().position(|t| *t == running.name) {
-                            self.checked.entry(path.clone()).or_default()[slot] = Some(level);
-                        }
-                        self.status.insert(path, (text, level, tooltip));
                     }
                     Msg::Missing { root, path } => {
                         let list = self.missing.entry(root).or_default();
@@ -6874,6 +6903,19 @@ mod tests {
         assert_eq!(app.shows[1].root, Path::new("/m/Tesla [sbd] 2"));
     }
 
+    /// A result of Folder tags on a show folder goes on the row of the show for which
+    /// `folderrename::target_folder` gives that folder (Concert/AUDIO); an ordinary show
+    /// keeps it on its own row, a neighbour with a longer name gets nothing.
+    #[test]
+    fn a_folder_tags_result_goes_on_the_row_it_renames() {
+        let shows = vec![show("/m/Concert/AUDIO", &["01.flac"]), show("/m/Concert 2/AUDIO", &["01.flac"]), show("/m/Plain", &["01.flac"]), show("/m/Box/Disc", &["01.flac"])];
+        assert_eq!(folder_rows(&shows, PathBuf::from("/m/Concert")), [PathBuf::from("/m/Concert/AUDIO")]);
+        assert_eq!(folder_rows(&shows, PathBuf::from("/m/Concert 2")), [PathBuf::from("/m/Concert 2/AUDIO")]);
+        assert_eq!(folder_rows(&shows, PathBuf::from("/m/Plain")), [PathBuf::from("/m/Plain")]);
+        // Not the folder Folder tags renames for any show: the result stays where it was sent.
+        assert_eq!(folder_rows(&shows, PathBuf::from("/m/Box")), [PathBuf::from("/m/Box")]);
+    }
+
     /// A drawing spectrogram of a report is dropped (drawn again from the new path); a window
     /// keeps the identity it was opened with.
     #[test]
@@ -6912,9 +6954,10 @@ mod tests {
         make("Tesla [sbd]");
         std::fs::write(music.join("Tesla [sbd]").join("Tesla [sbd].ffp"), "01.flac:00\n").unwrap();
         make("Concert/AUDIO");
+        make("Concert 2/AUDIO"); // a neighbour, not renamed: its rows never change
         make("Yes");
         let shows = scan_paths(std::slice::from_ref(&music), &HashSet::new());
-        assert_eq!(shows.len(), 3);
+        assert_eq!(shows.len(), 4);
         let mut app = app_with(shows);
         app.status.retain(|p, _| p.is_file());
         let before = rows_state(&app);
@@ -6952,6 +6995,11 @@ mod tests {
                 Msg::Status { path, text, level, tooltip } => {
                     app.status.insert(path, (text, level, tooltip));
                 }
+                Msg::FolderStatus { folder, text, level } => {
+                    for path in folder_rows(&app.shows, folder) {
+                        app.status.insert(path, (text.clone(), level, String::new()));
+                    }
+                }
                 _ => {}
             }
         }
@@ -6964,8 +7012,9 @@ mod tests {
         assert!(app.status[&yes_root].0.contains("not rolled back"));
         // The two others: as at first, but for their rollback result on the show folder.
         assert!(app.status.remove(&music.join("Tesla [sbd]")).unwrap().0.contains("given back its former name"));
-        // Concert/AUDIO: the result goes on the folder renamed, Concert (not a row: E4 defect, fixed apart).
-        assert!(app.status.remove(&music.join("Concert")).unwrap().0.contains("given back its former name"));
+        // Concert/AUDIO: the result on the folder renamed (Concert) shows on its row.
+        assert!(app.status.remove(&music.join("Concert/AUDIO")).unwrap().0.contains("given back its former name"));
+        assert!(!app.status.contains_key(&music.join("Concert")));
         app.status.remove(&yes_root);
         let back: Vec<String> = rows_state(&app).into_iter().filter(|l| !l.contains("Yes")).collect();
         let first: Vec<String> = before.into_iter().filter(|l| !l.contains("Yes")).collect();

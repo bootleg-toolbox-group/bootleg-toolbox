@@ -69,6 +69,10 @@ pub enum Msg {
     /// A show folder renamed (Folder tags, or its rollback): every path at or under `old` now
     /// goes under `new` in the list and its tables (plan §5.3), nothing read again.
     Moved { old: PathBuf, new: PathBuf },
+    /// The result of Folder tags or of its rollback on a show folder renamed: on the rows of
+    /// the shows for which `folderrename::target_folder` gives that folder (the one above
+    /// AUDIO), else on the folder itself.
+    FolderStatus { folder: PathBuf, text: String, level: Level },
     Finished { summary: String, rescan: bool },
 }
 
@@ -550,6 +554,10 @@ impl Ctx {
             level,
             tooltip: tooltip.into(),
         });
+    }
+    /// A result of Folder tags on a show folder (`Msg::FolderStatus`).
+    fn folder_status(&self, folder: &Path, text: impl Into<String>, level: Level) {
+        let _ = self.tx.send(Msg::FolderStatus { folder: folder.to_path_buf(), text: text.into(), level });
     }
     /// A show folder renamed: the list follows (`Msg::Moved`).
     fn moved(&self, old: &Path, new: &Path) {
@@ -2677,7 +2685,11 @@ pub(crate) fn op_rollback(ctx: &Ctx, dir: Option<&Path>, run: &Path, which: &[us
             }
             Rolled::Folder(RolledBack::NotDone(why)) | Rolled::Refused(why) => (format!("{}: folder not rolled back: {why}", show.name), Level::Error),
         };
-        ctx.status(&at, &text, level, "");
+        if show.folder.is_some() {
+            ctx.folder_status(&at, &text, level);
+        } else {
+            ctx.status(&at, &text, level, "");
+        }
         ctx.log(text, level);
         shows += 1;
     });
