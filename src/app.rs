@@ -809,7 +809,9 @@ fn color(level: Level) -> Option<Color32> {
         // enough to read on white.
         Level::Warn if dark => Some(Color32::from_rgb(240, 196, 60)),
         Level::Warn => Some(Color32::from_rgb(138, 101, 0)),
-        Level::Error if dark => Some(Color32::from_rgb(217, 69, 61)),
+        // Lighter in the dark theme, for text (≈5.5:1 on the window ground); the dots and marks keep
+        // the deeper red (`vivid`), under which their white mark reads better.
+        Level::Error if dark => Some(Color32::from_rgb(240, 100, 90)),
         Level::Error => Some(Color32::from_rgb(196, 36, 30)),
     }
 }
@@ -830,6 +832,7 @@ fn vivid(level: Level) -> Color32 {
         Level::Warn if !dark => Color32::from_rgb(232, 176, 0),
         Level::Info if dark => Color32::from_rgb(110, 160, 240),
         Level::Info => Color32::from_rgb(52, 120, 220),
+        Level::Error if dark => Color32::from_rgb(217, 69, 61),
         level => color(level).unwrap_or(Color32::GRAY),
     }
 }
@@ -7184,6 +7187,21 @@ mod tests {
     /// What the right-click menu offers: a concert, one track, tracks of one or two concerts, a disc, a video, one row
     /// that is a missing file.
     /// The columns of the table are those of the settings (`ops::COLUMNS`), in the same order.
+    /// The error red: lighter for text in the dark theme, the deeper one kept for dots and
+    /// marks; the light theme unchanged.
+    #[test]
+    fn error_red_for_text_and_for_marks() {
+        let before = DARK_THEME.load(Ordering::Relaxed);
+        let rgb = Color32::from_rgb;
+        DARK_THEME.store(true, Ordering::Relaxed);
+        let dark = (color(Level::Error), vivid(Level::Error));
+        DARK_THEME.store(false, Ordering::Relaxed);
+        let light = (color(Level::Error), vivid(Level::Error));
+        DARK_THEME.store(before, Ordering::Relaxed);
+        assert_eq!(dark, (Some(rgb(240, 100, 90)), rgb(217, 69, 61)));
+        assert_eq!(light, (Some(rgb(196, 36, 30)), rgb(196, 36, 30)));
+    }
+
     #[test]
     fn the_columns_are_those_of_the_settings() {
         assert_eq!(Col::ALL.map(Col::title), crate::ops::COLUMNS);
