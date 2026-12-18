@@ -66,6 +66,9 @@ pub enum Msg {
     MediaInfo { title: String, text: String },
     /// setlist.fm has several shows of the artist that day: the user chooses one.
     SetlistChoice { root: PathBuf, shows: Vec<crate::setlistfm::Show> },
+    /// A show folder renamed (Folder tags, or its rollback): every path at or under `old` now
+    /// goes under `new` in the list and its tables (plan §5.3), nothing read again.
+    Moved { old: PathBuf, new: PathBuf },
     Finished { summary: String, rescan: bool },
 }
 
@@ -548,6 +551,20 @@ impl Ctx {
             tooltip: tooltip.into(),
         });
     }
+    /// A show folder renamed: the list follows (`Msg::Moved`).
+    fn moved(&self, old: &Path, new: &Path) {
+        let _ = self.tx.send(Msg::Moved { old: old.to_path_buf(), new: new.to_path_buf() });
+    }
+    /// A context for a test, its messages sent to `tx`.
+    #[cfg(test)]
+    pub(crate) fn for_tests(tx: Sender<Msg>) -> Ctx {
+        Ctx { tx, cancel: Arc::new(AtomicBool::new(false)), opt: Options::default(), done: AtomicUsize::new(0), total: AtomicUsize::new(0), rescan: AtomicBool::new(false) }
+    }
+    /// The task asked for the list to be read again when it ends.
+    #[cfg(test)]
+    pub(crate) fn rescans(&self) -> bool {
+        self.rescan.load(Ordering::SeqCst)
+    }
     /// The outline of a file an analysis just read whole, for its mini waveform.
     fn wave(&self, path: &Path) {
         if let Some(levels) = crate::dsp::take_wave(path) {
@@ -630,7 +647,7 @@ pub fn spawn(op: Op, shows: Vec<Show>, files: Vec<PathBuf>, opt: Options, tx: Se
                 Op::Tag(jobs) => op_tag(&ctx, jobs),
                 Op::Setlist => op_setlist(&ctx, &shows),
                 Op::ExtractAudio(tracks) => op_extract_audio(&ctx, tracks),
-                Op::Rollback { run, shows } => op_rollback(&ctx, run, shows),
+                Op::Rollback { run, shows } => op_rollback(&ctx, crate::undo::dir().as_deref(), run, shows),
                 Op::ShareCard(cards) => op_share_card(&ctx, cards),
                 Op::AfterFlac { roots, sources, trash_sources, trash_checksums, create_ffp } => {
                     op_after_flac(&ctx, roots, sources, *trash_sources, trash_checksums, *create_ffp)
@@ -2611,19 +2628,24 @@ pub fn setlist_outcome(root: &Path, show: &crate::setlistfm::Show) -> (String, L
     }
 }
 
-/// Rolls back shows of an undo journal run (Tag and rename or Folder tags), then keeps in the
-/// journal what could not be.
-fn op_rollback(ctx: &Ctx, run: &Path, which: &[usize]) -> String {
+/// Rolls back shows of an undo journal run (Tag and rename or Folder tags; journals in `dir`),
+/// then keeps in the journal what could not be. A Tag and rename rolled back reads the list
+/// again; a show folder given back its former name rewrites the rows instead (`Msg::Moved`).
+pub(crate) fn op_rollback(ctx: &Ctx, dir: Option<&Path>, run: &Path, which: &[usize]) -> String {
     use crate::folderrename::RolledBack;
     use crate::undo::Rolled;
     let Some(batch) = crate::undo::load(run) else {
         return "The undo journal cannot be read.".into();
     };
-    ctx.add_total(which.iter().filter_map(|&i| batch.shows.get(i)).map(|s| s.files.len()).sum());
-    ctx.rescan.store(true, Ordering::SeqCst);
+    let picked: Vec<_> = which.iter().filter_map(|&i| batch.shows.get(i)).collect();
+    ctx.add_total(picked.iter().map(|s| s.files.len()).sum());
+    if picked.iter().any(|s| s.folder.is_none()) {
+        ctx.rescan.store(true, Ordering::SeqCst);
+    }
     let (mut restored, mut shows) = (0, 0);
-    let dir = crate::undo::dir();
-    let saved = crate::undo::roll_back_run(dir.as_deref(), run, which, &ctx.cancel, |show, rolled| {
+    let saved = crate::undo::roll_back_run(dir, run, which, &ctx.cancel, |show, rolled| {
+        // The result goes on the show folder where it is now.
+        let mut at = show.root.clone();
         ctx.advance(show.files.len());
         let (text, level) = match rolled {
             Rolled::Files(out) => {
@@ -2636,6 +2658,10 @@ fn op_rollback(ctx: &Ctx, run: &Path, which: &[usize]) -> String {
                 (format!("{}: {} given back as they were{checksums}", show.name, plural(out.restored, "file", "files")), level)
             }
             Rolled::Folder(RolledBack::Done { checksums, changed }) => {
+                if let Some(folder) = &show.folder {
+                    ctx.moved(&folder.new, &folder.old);
+                    at = folder.old.clone();
+                }
                 for file in changed {
                     ctx.log(crate::folderrename::changed_note(&show.name, file), Level::Info);
                 }
@@ -2644,11 +2670,14 @@ fn op_rollback(ctx: &Ctx, run: &Path, which: &[usize]) -> String {
                 (format!("{}: folder given back its former name{files}", show.name), Level::Ok)
             }
             Rolled::Folder(RolledBack::NeverRenamed) => {
+                if let Some(folder) = &show.folder {
+                    at = folder.old.clone();
+                }
                 (format!("{}: the folder still had its former name (never renamed): nothing to do, taken out of the undo journal", show.name), Level::Info)
             }
             Rolled::Folder(RolledBack::NotDone(why)) | Rolled::Refused(why) => (format!("{}: folder not rolled back: {why}", show.name), Level::Error),
         };
-        ctx.status(&show.root, &text, level, "");
+        ctx.status(&at, &text, level, "");
         ctx.log(text, level);
         shows += 1;
     });

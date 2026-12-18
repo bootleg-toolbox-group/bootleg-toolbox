@@ -1226,6 +1226,9 @@ pub struct App {
     plots: HashMap<PathBuf, PlotState>,
     /// Share cards asked from the end-of-task band: made on the next frame.
     pending_share: Option<Vec<PathBuf>>,
+    /// The report and spectrogram windows of files whose show folder was renamed: their path
+    /// now, and the one their window was opened with (the window stays the same).
+    window_ids: HashMap<PathBuf, PathBuf>,
 }
 
 /// A drawn spectrogram, and the file's outline read on the way.
@@ -1235,6 +1238,52 @@ enum PlotState {
     Pending(Receiver<PlotDone>),
     Ready { texture: egui::TextureHandle, nyquist: f64, seconds: f64 },
     Failed(String),
+}
+
+/// A show folder renamed: every path at or under `old` goes under `new` (`App::moved`).
+struct Move<'a> {
+    old: &'a Path,
+    new: &'a Path,
+}
+
+impl Move<'_> {
+    /// `p` under the new name, or None when it is not at or under the folder renamed.
+    fn of(&self, p: &Path) -> Option<PathBuf> {
+        let rest = p.strip_prefix(self.old).ok()?;
+        Some(if rest.as_os_str().is_empty() { self.new.to_path_buf() } else { self.new.join(rest) })
+    }
+    fn path(&self, p: &mut PathBuf) {
+        if let Some(to) = self.of(p) {
+            *p = to;
+        }
+    }
+    fn opt(&self, p: &mut Option<PathBuf>) {
+        if let Some(p) = p {
+            self.path(p);
+        }
+    }
+    fn paths<'p>(&self, list: impl IntoIterator<Item = &'p mut PathBuf>) {
+        list.into_iter().for_each(|p| self.path(p));
+    }
+    fn set(&self, set: &mut HashSet<PathBuf>) {
+        if set.iter().any(|p| self.of(p).is_some()) {
+            *set = set.drain().map(|p| self.of(&p).unwrap_or(p)).collect();
+        }
+    }
+    /// The keys of a table moved, each value kept with its key.
+    fn keys<V>(&self, map: &mut HashMap<PathBuf, V>) {
+        if map.keys().any(|p| self.of(p).is_some()) {
+            *map = map.drain().map(|(p, v)| (self.of(&p).unwrap_or(p), v)).collect();
+        }
+    }
+    fn show(&self, show: &mut Show) {
+        self.path(&mut show.root);
+        self.paths(&mut show.files);
+    }
+    fn tag_dialog(&self, d: &mut TagDialog) {
+        self.show(&mut d.show);
+        self.paths(d.infos.iter_mut().map(|(p, _)| p));
+    }
 }
 
 /// How long a row glows after its result came.
@@ -1375,6 +1424,72 @@ struct Spectrogram {
 }
 
 impl App {
+    /// The application with these settings and an empty list, before any window exists.
+    fn blank(opt: Options) -> App {
+    App {
+        opt,
+        roots: Vec::new(),
+        excluded: HashSet::new(),
+        shows: Vec::new(),
+        info: HashMap::new(),
+        status: HashMap::new(),
+        missing: HashMap::new(),
+        source: HashMap::new(),
+        collapsed: HashSet::new(),
+        selected: HashSet::new(),
+        anchor: None,
+        drag_select: None,
+        log: vec![(format!("{APP_NAME} {APP_VERSION} ready."), Level::Ok)],
+        running: None,
+        flash: None,
+        settings: None,
+        edit_lists: None,
+        reset_note: false,
+        about: false,
+        help: false,
+        info_choice: None,
+        tag_dialog: None,
+        setlist_choices: Vec::new(),
+        extract_dialog: None,
+        undo_dialog: None,
+        tag_batch: None,
+        window_level_set: false,
+        dialog: None,
+        parent: None,
+        title: String::new(),
+        menu_open: false,
+        spectrograms: Vec::new(),
+        reports: HashMap::new(),
+        open_reports: Vec::new(),
+        speed: HashMap::new(),
+        fit_columns: true,
+        converted: None,
+        float_pending: None,
+        float_dialog: None,
+        pending_torrents: None,
+        media_windows: Vec::new(),
+        after_flac: None,
+        clipboard: None,
+        update_check: None,
+        newer_version: None,
+        filter: None,
+        toasts: Vec::new(),
+        toasts_made: 0,
+        results_of: None,
+        checked: HashMap::new(),
+        bottom_top: f32::INFINITY,
+        lineage: HashMap::new(),
+        quality: HashMap::new(),
+        list_bytes: 0,
+        fresh: HashMap::new(),
+        banner: None,
+        waves: HashMap::new(),
+        plots: HashMap::new(),
+        pending_share: None,
+        window_ids: HashMap::new(),
+    }
+    }
+
     fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>) -> Self {
         let mut opt: Options = cc.storage.and_then(|s| eframe::get_value(s, "options")).unwrap_or_default();
         opt.migrate();
@@ -1383,67 +1498,7 @@ impl App {
             opt.tag_scheme = Default::default();
             opt.tag_rename = false;
         }
-        let mut app = App {
-            opt,
-            roots: Vec::new(),
-            excluded: HashSet::new(),
-            shows: Vec::new(),
-            info: HashMap::new(),
-            status: HashMap::new(),
-            missing: HashMap::new(),
-            source: HashMap::new(),
-            collapsed: HashSet::new(),
-            selected: HashSet::new(),
-            anchor: None,
-            drag_select: None,
-            log: vec![(format!("{APP_NAME} {APP_VERSION} ready."), Level::Ok)],
-            running: None,
-            flash: None,
-            settings: None,
-            edit_lists: None,
-            reset_note: false,
-            about: false,
-            help: false,
-            info_choice: None,
-            tag_dialog: None,
-            setlist_choices: Vec::new(),
-            extract_dialog: None,
-            undo_dialog: None,
-            tag_batch: None,
-            window_level_set: false,
-            dialog: None,
-            parent: None,
-            title: String::new(),
-            menu_open: false,
-            spectrograms: Vec::new(),
-            reports: HashMap::new(),
-            open_reports: Vec::new(),
-            speed: HashMap::new(),
-            fit_columns: true,
-            converted: None,
-            float_pending: None,
-            float_dialog: None,
-            pending_torrents: None,
-            media_windows: Vec::new(),
-            after_flac: None,
-            clipboard: None,
-            update_check: None,
-            newer_version: None,
-            filter: None,
-            toasts: Vec::new(),
-            toasts_made: 0,
-            results_of: None,
-            checked: HashMap::new(),
-            bottom_top: f32::INFINITY,
-            lineage: HashMap::new(),
-            quality: HashMap::new(),
-            list_bytes: 0,
-            fresh: HashMap::new(),
-            banner: None,
-            waves: HashMap::new(),
-            plots: HashMap::new(),
-            pending_share: None,
-        };
+        let mut app = App::blank(opt);
         cc.egui_ctx.set_fonts(crate::fonts::definitions());
         cc.egui_ctx.all_styles_mut(|style| {
             style.spacing.button_padding = egui::vec2(10.0, 5.0);
@@ -1745,6 +1800,9 @@ impl App {
         self.banner = None;
         self.waves.clear();
         self.plots.clear();
+        // The spectrogram windows stay open.
+        let spectrograms: HashSet<&PathBuf> = self.spectrograms.iter().map(|s| &s.source).collect();
+        self.window_ids.retain(|p, _| spectrograms.contains(p));
     }
 
     fn rebuild(&mut self) {
@@ -1769,6 +1827,120 @@ impl App {
         if self.opt.collapsed_view {
             let new: Vec<PathBuf> = self.shows.iter().map(|s| s.root.clone()).filter(|r| !before.contains(r)).collect();
             self.collapsed.extend(new);
+        }
+    }
+
+    /// A show folder renamed (Folder tags, or its rollback; plan §5.3): every path at or under
+    /// `old` goes under `new`, in the list and in every table and window that keeps a path,
+    /// results and selection kept, nothing read again but the badge and the Quality tags of the
+    /// shows moved. A spectrogram being drawn for a report is drawn again from the new path.
+    fn moved(&mut self, old: &Path, new: &Path) {
+        let m = Move { old, new };
+        let touched: Vec<PathBuf> = self.shows.iter().filter_map(|s| m.of(&s.root)).collect();
+        // Report and spectrogram windows keep the identity they were opened with.
+        let windows: HashSet<PathBuf> = self.open_reports.iter().map(|(_, p)| p.clone()).chain(self.spectrograms.iter().map(|s| s.source.clone())).collect();
+        for p in windows {
+            if let Some(to) = m.of(&p) {
+                let first = self.window_ids.remove(&p).unwrap_or(p);
+                self.window_ids.insert(to, first);
+            }
+        }
+        // The list.
+        m.paths(&mut self.roots);
+        m.set(&mut self.excluded);
+        for show in &mut self.shows {
+            m.show(show);
+        }
+        m.set(&mut self.collapsed);
+        m.set(&mut self.selected);
+        if let Some((_, set)) = &mut self.drag_select {
+            m.set(set);
+        }
+        // Results and what goes with them.
+        m.keys(&mut self.info);
+        m.keys(&mut self.status);
+        m.keys(&mut self.missing);
+        for files in self.missing.values_mut() {
+            m.paths(files);
+        }
+        m.keys(&mut self.source);
+        m.keys(&mut self.speed);
+        if self.reports.keys().any(|(_, p)| m.of(p).is_some()) {
+            self.reports = self.reports.drain().map(|((kind, p), r)| ((kind, m.of(&p).unwrap_or(p)), r)).collect();
+        }
+        for (_, p) in &mut self.open_reports {
+            m.path(p);
+        }
+        m.keys(&mut self.checked);
+        m.keys(&mut self.fresh);
+        m.keys(&mut self.waves);
+        self.plots.retain(|p, plot| m.of(p).is_none() || !matches!(plot, PlotState::Pending(_)));
+        m.keys(&mut self.plots);
+        // The badge and the Quality tags, read from the new names.
+        self.lineage.retain(|p, _| m.of(p).is_none());
+        self.quality.retain(|p, _| m.of(p).is_none());
+        for root in touched {
+            self.lineage.insert(root.clone(), ops::show_lineage(&root, &self.opt.folder_tags));
+            self.quality.insert(root.clone(), show_quality(&root, &self.opt.folder_tags));
+        }
+        // Windows, notifications and what waits for the user.
+        for spec in &mut self.spectrograms {
+            m.path(&mut spec.source);
+        }
+        for toast in &mut self.toasts {
+            m.opt(&mut toast.folder);
+        }
+        if let Some(banner) = &mut self.banner {
+            m.paths(&mut banner.roots);
+        }
+        for list in [&mut self.pending_share, &mut self.pending_torrents].into_iter().flatten() {
+            m.paths(list);
+        }
+        if let Some((_, sources, _, _)) = &mut self.converted {
+            m.paths(sources);
+        }
+        if let Some(a) = &mut self.after_flac {
+            m.paths(&mut a.roots);
+            m.paths(&mut a.sources);
+            m.paths(&mut a.old);
+        }
+        for f in [&mut self.float_pending, &mut self.float_dialog].into_iter().flatten() {
+            f.shows.iter_mut().for_each(|s| m.show(s));
+            m.paths(&mut f.files);
+            m.paths(f.scans.iter_mut().map(|(p, _)| p));
+        }
+        if let Some(d) = &mut self.tag_dialog {
+            m.tag_dialog(d);
+        }
+        if let Some(batch) = &mut self.tag_batch {
+            for row in &mut batch.rows {
+                m.show(&mut row.show);
+                if let Some(d) = &mut row.plan {
+                    m.tag_dialog(d);
+                }
+            }
+        }
+        for c in &mut self.setlist_choices {
+            m.path(&mut c.root);
+        }
+        if let Some(c) = &mut self.info_choice {
+            m.path(&mut c.root);
+            m.paths(&mut c.candidates);
+        }
+        if let Some(d) = &mut self.extract_dialog {
+            m.paths(d.titles.iter_mut().map(|t| &mut t.source));
+        }
+        if let Some((Dialog::SaveSpectrogram(p), _)) = &mut self.dialog {
+            m.path(p);
+        }
+        // The task that renames: what it still sends names the new paths.
+        if let Some(r) = &mut self.running {
+            m.paths(&mut r.open_after);
+            m.set(&mut r.files);
+            m.set(&mut r.done_files);
+            m.paths(&mut r.roots);
+            m.set(&mut r.updated);
+            m.keys(&mut r.work);
         }
     }
 
@@ -2218,6 +2390,7 @@ impl App {
 
     fn poll(&mut self) {
         let mut finished = None;
+        let mut moved = None;
         if let Some(running) = &mut self.running {
             let started = Instant::now();
             while let Ok(msg) = running.rx.try_recv() {
@@ -2298,6 +2471,11 @@ impl App {
                             pending.scans = found;
                         }
                     }
+                    Msg::Moved { old, new } => {
+                        // Applied before the next messages, which name the new paths.
+                        moved = Some((old, new));
+                        break;
+                    }
                     Msg::Finished { summary, rescan } => {
                         finished = Some((summary, rescan));
                         break;
@@ -2307,6 +2485,10 @@ impl App {
                     break; // keep the window responsive
                 }
             }
+        }
+        if let Some((old, new)) = moved {
+            self.moved(&old, &new);
+            return; // the next messages on the next frame (the task runs: it repaints)
         }
         if let Some((summary, rescan)) = finished {
             let ended = self.running.take();
@@ -5513,7 +5695,7 @@ impl App {
                 continue;
             };
             let is_show = self.shows.iter().any(|s| &s.root == path);
-            let id = egui::ViewportId::from_hash_of(("report", *kind, path));
+            let id = egui::ViewportId::from_hash_of(("report", *kind, self.window_ids.get(path).unwrap_or(path)));
             let window_title = format!("{} - {}", report.heading, report.title);
             let builder = egui::ViewportBuilder::default()
                 .with_icon(app_icon())
@@ -5703,7 +5885,7 @@ impl App {
             // Image size in points: shown pixel for pixel when the window keeps its first size.
             let size = egui::vec2(spec.image.width as f32, spec.image.height as f32) / ppp;
             let title = format!("Spectrogram - {}", file_name(&spec.source));
-            let id = egui::ViewportId::from_hash_of(("spectrogram", &spec.source));
+            let id = egui::ViewportId::from_hash_of(("spectrogram", self.window_ids.get(&spec.source).unwrap_or(&spec.source)));
             let builder = egui::ViewportBuilder::default()
                 .with_icon(app_icon())
                 .with_window_level(level)
@@ -6558,5 +6740,236 @@ mod tests {
         // Only what the running task has reached.
         let updated: HashSet<PathBuf> = [p(""), p("08.flac"), p("05.flac")].into();
         assert_eq!(tally_levels(files.iter().chain(&missing), &status, Some(&updated)), [0, 0, 2]);
+    }
+
+    // ------------------------------------------------------------ rows after a rename (§5.3)
+
+    /// Everything the rows show and what keeps a path, sorted: two states compare as text
+    /// (separators written "/", as joined under Windows they are "\\").
+    fn rows_state(app: &App) -> Vec<String> {
+        let mut out = rows_texts(app);
+        for l in &mut out {
+            *l = l.replace("\\\\", "/");
+        }
+        out.sort();
+        out
+    }
+
+    fn rows_texts(app: &App) -> Vec<String> {
+        fn sorted<T: std::fmt::Debug>(name: &str, items: impl IntoIterator<Item = T>) -> Vec<String> {
+            let mut v: Vec<String> = items.into_iter().map(|i| format!("{name} {i:?}")).collect();
+            v.sort();
+            v
+        }
+        let mut out = Vec::new();
+        out.extend(sorted("root", &app.roots));
+        out.extend(sorted("excluded", &app.excluded));
+        out.extend(app.shows.iter().map(|s| format!("show {:?} {:?}", s.root, s.files)));
+        out.extend(sorted("collapsed", &app.collapsed));
+        out.extend(sorted("selected", &app.selected));
+        out.extend(sorted("status", &app.status));
+        out.extend(sorted("source", &app.source));
+        out.extend(sorted("speed", &app.speed));
+        out.extend(sorted("missing", &app.missing));
+        out.extend(sorted("checked", &app.checked));
+        out.extend(sorted("wave", &app.waves));
+        out.extend(sorted("report", app.reports.iter().map(|((k, p), r)| (k, p, Arc::as_ptr(r)))));
+        out.extend(app.open_reports.iter().map(|r| format!("open report {r:?}")));
+        out.extend(sorted("lineage", &app.lineage));
+        out.extend(sorted("quality", &app.quality));
+        out.extend(app.spectrograms.iter().map(|s| format!("spectrogram {:?}", s.source)));
+        out
+    }
+
+    /// Every path the rows and their tables keep.
+    fn rows_paths(app: &App) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = app.roots.iter().chain(&app.excluded).cloned().collect();
+        v.extend(app.shows.iter().flat_map(|s| std::iter::once(&s.root).chain(&s.files)).cloned());
+        v.extend(app.collapsed.iter().chain(&app.selected).cloned());
+        v.extend(app.status.keys().chain(app.source.keys()).chain(app.speed.keys()).chain(app.checked.keys()).chain(app.waves.keys()).cloned());
+        v.extend(app.missing.iter().flat_map(|(k, files)| std::iter::once(k).chain(files)).cloned());
+        v.extend(app.reports.keys().map(|(_, p)| p.clone()).chain(app.open_reports.iter().map(|(_, p)| p.clone())));
+        v.extend(app.lineage.keys().chain(app.quality.keys()).cloned());
+        v.extend(app.spectrograms.iter().map(|s| s.source.clone()));
+        v
+    }
+
+    /// A list with results on every row: the shows of `roots` with their files (as given).
+    fn app_with(shows: Vec<Show>) -> App {
+        let mut app = App::blank(Options::default());
+        app.roots = shows.iter().map(|s| s.root.clone()).collect();
+        for show in &shows {
+            let root = &show.root;
+            app.lineage.insert(root.clone(), ops::show_lineage(root, &app.opt.folder_tags));
+            app.quality.insert(root.clone(), show_quality(root, &app.opt.folder_tags));
+            app.reports.insert((ReportKind::Lossless, root.clone()), Arc::new(crate::report::Report { title: file_name(root), ..Default::default() }));
+            app.missing.insert(root.clone(), vec![root.join("lost.flac")]);
+            app.collapsed.insert(root.clone());
+            for (i, f) in show.files.iter().enumerate() {
+                let n = format!("{} {i}", file_name(f));
+                app.status.insert(f.clone(), (format!("ok {n}"), Level::Ok, String::new()));
+                app.source.insert(f.clone(), (format!("Lossless {n}"), Level::Ok, format!("tip {n}")));
+                app.speed.insert(f.clone(), (format!("Speed {n}"), Level::Warn, String::new()));
+                app.checked.insert(f.clone(), [Some(Level::Ok), None]);
+                app.waves.insert(f.clone(), vec![i as f32]);
+                app.reports.insert((ReportKind::Speed, f.clone()), Arc::new(crate::report::Report::default()));
+                app.selected.insert(f.clone());
+            }
+            if let Some(f) = show.files.first() {
+                app.excluded.insert(f.with_extension("cue"));
+                app.open_reports.push((ReportKind::Speed, f.clone()));
+                app.spectrograms.push(Spectrogram { source: f.clone(), image: crate::spectrogram::Image { width: 1, height: 1, rgba: vec![0; 4] }, texture: None });
+            }
+        }
+        app.shows = shows;
+        app
+    }
+
+    fn show(root: &str, files: &[&str]) -> Show {
+        Show { root: PathBuf::from(root), files: files.iter().map(|f| Path::new(root).join(f)).collect() }
+    }
+
+    /// Plan §5.3: a renamed folder rewrites its rows and every table, results and selection
+    /// kept; a show beside it with a longer name is not touched; renaming back gives the same
+    /// state. A change of case alone ([sbd] → [SBD]), and a show in Concert/AUDIO (the folder
+    /// renamed is Concert).
+    #[test]
+    fn rows_follow_a_renamed_folder_and_come_back() {
+        let shows = || vec![
+            show("/m/Tesla [sbd]", &["CD1/01.flac", "CD2/01.flac"]),
+            show("/m/Tesla [sbd] 2", &["01.flac"]),
+            show("/m/Concert/AUDIO", &["01.flac", "02.flac"]),
+        ];
+        let mut app = app_with(shows());
+        let before = rows_state(&app);
+        let count = rows_paths(&app).len();
+        for (old, new) in [("/m/Tesla [sbd]", "/m/Tesla [SBD]"), ("/m/Concert", "/m/Concert [IEM]")] {
+            let (old, new) = (Path::new(old), Path::new(new));
+            app.moved(old, new);
+            let paths = rows_paths(&app);
+            assert_eq!(paths.len(), count, "nothing lost, nothing doubled");
+            assert!(!paths.iter().any(|p| p.starts_with(old)), "nothing left under {old:?}");
+            let state = rows_state(&app);
+            assert_eq!(state.len(), before.len());
+            // Every entry of before is there, under the new name.
+            // In the Debug texts, a path at or under `old`: "old" or "old/...".
+            let (o, n) = (old.to_str().unwrap(), new.to_str().unwrap());
+            let moved_before: Vec<String> = before.iter().map(|l| l.replace(&format!("\"{o}\""), &format!("\"{n}\"")).replace(&format!("\"{o}/"), &format!("\"{n}/"))).collect();
+            let unchanged = |l: &&String| !l.starts_with("lineage") && !l.starts_with("quality");
+            let mut a: Vec<&String> = moved_before.iter().filter(unchanged).collect();
+            let mut b: Vec<&String> = state.iter().filter(unchanged).collect();
+            a.sort();
+            b.sort();
+            assert_eq!(a, b, "{old:?} → {new:?}");
+            app.moved(new, old);
+            assert_eq!(rows_state(&app), before, "{new:?} → {old:?} gives the rows back");
+        }
+        // The badge and the Quality column are read from the new name.
+        app.moved(Path::new("/m/Concert"), Path::new("/m/Concert [IEM] [EX]"));
+        let root = PathBuf::from("/m/Concert [IEM] [EX]/AUDIO");
+        assert_eq!(app.lineage[&root], Some(("IEM".to_string(), false)));
+        assert_eq!(app.quality[&root], ["EX"]);
+        assert_eq!(app.shows[2].files[0], root.join("01.flac"));
+        // The neighbour with a longer name kept its paths.
+        assert_eq!(app.shows[1].root, Path::new("/m/Tesla [sbd] 2"));
+    }
+
+    /// A drawing spectrogram of a report is dropped (drawn again from the new path); a window
+    /// keeps the identity it was opened with.
+    #[test]
+    fn windows_keep_their_identity_after_a_rename() {
+        let mut app = app_with(vec![show("/m/Show", &["01.flac"])]);
+        let (_tx, rx) = mpsc::channel();
+        app.plots.insert(PathBuf::from("/m/Show/01.flac"), PlotState::Pending(rx));
+        app.moved(Path::new("/m/Show"), Path::new("/m/Show [SBD]"));
+        assert!(app.plots.is_empty());
+        let now = PathBuf::from("/m/Show [SBD]/01.flac");
+        assert_eq!(app.window_ids.get(&now), Some(&PathBuf::from("/m/Show/01.flac")));
+        app.moved(Path::new("/m/Show [SBD]"), Path::new("/m/Show [SBD] [EX]"));
+        assert_eq!(app.window_ids.get(&PathBuf::from("/m/Show [SBD] [EX]/01.flac")), Some(&PathBuf::from("/m/Show/01.flac")));
+        assert_eq!(app.window_ids.len(), 1);
+    }
+
+    /// End to end on copies in target/ (never /tmp): Folder tags renames (what the task will
+    /// send, `Msg::Moved`), then Undo tagging rolls back through `ops::op_rollback`: the rows
+    /// follow, their files are found on the disk at each step, and come back as they were. A
+    /// show whose rollback is refused keeps its rows exactly; a Folder tags rollback does not
+    /// read the list again.
+    #[test]
+    fn rename_and_rollback_rewrite_the_rows() {
+        use crate::folderrename::{apply, plan, Applied, Request};
+        use crate::undo::{Recorder, RunKind};
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("app-rows-tests").join(std::process::id().to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        // Absolute as the list makes them (under Windows, with the drive).
+        let (music, undo_dir) = (std::path::absolute(dir.join("music")).unwrap(), dir.join("undo"));
+        let make = |rel: &str| {
+            let d = music.join(rel);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("01.flac"), b"fLaC").unwrap();
+            std::fs::write(d.join("02.flac"), b"fLaC").unwrap();
+        };
+        make("Tesla [sbd]");
+        std::fs::write(music.join("Tesla [sbd]").join("Tesla [sbd].ffp"), "01.flac:00\n").unwrap();
+        make("Concert/AUDIO");
+        make("Yes");
+        let shows = scan_paths(std::slice::from_ref(&music), &HashSet::new());
+        assert_eq!(shows.len(), 3);
+        let mut app = app_with(shows);
+        app.status.retain(|p, _| p.is_file());
+        let before = rows_state(&app);
+        let on_disk = |app: &App| app.shows.iter().all(|s| s.root.is_dir() && s.files.iter().all(|f| f.is_file()));
+        // Folder tags.
+        let requests: Vec<Request> = [("Tesla [sbd]", "Tesla [SBD]"), ("Concert/AUDIO", "Concert [IEM]"), ("Yes", "Yes [AUD]")]
+            .iter()
+            .map(|(root, name)| Request { target: crate::folderrename::target_folder(&music.join(root)), name: name.to_string() })
+            .collect();
+        let plans = plan(&requests, cfg!(windows), true);
+        let mut rec = Recorder::in_dir(Some(undo_dir.clone()), RunKind::FolderTags);
+        let applied = apply(&plans, &mut rec);
+        let run = rec.run().unwrap().to_path_buf();
+        rec.finish();
+        for (p, a) in plans.iter().zip(&applied) {
+            assert!(matches!(a, Applied::Renamed { .. }), "{a:?}");
+            app.moved(&p.target, &p.new);
+        }
+        assert!(on_disk(&app));
+        assert_eq!(app.lineage[&music.join("Concert [IEM]/AUDIO")], Some(("IEM".to_string(), false)));
+        // The rollback of Yes is refused: a folder took its former name since.
+        std::fs::create_dir(music.join("Yes")).unwrap();
+        let yes_renamed: Vec<String> = rows_state(&app).into_iter().filter(|l| l.contains("Yes [AUD]")).collect();
+        let (tx, rx) = mpsc::channel();
+        let ctx = ops::Ctx::for_tests(tx);
+        ops::op_rollback(&ctx, Some(&undo_dir), &run, &[0, 1, 2]);
+        assert!(!ctx.rescans(), "a Folder tags rollback rewrites the rows, it does not read the list again");
+        let mut moves = 0;
+        for msg in rx.try_iter() {
+            match msg {
+                Msg::Moved { old, new } => {
+                    app.moved(&old, &new);
+                    moves += 1;
+                }
+                Msg::Status { path, text, level, tooltip } => {
+                    app.status.insert(path, (text, level, tooltip));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(moves, 2);
+        assert!(on_disk(&app));
+        // The refused show: its rows exactly as before the rollback (its result says why).
+        let yes_now: Vec<String> = rows_state(&app).into_iter().filter(|l| l.contains("Yes [AUD]") && !l.contains("not rolled back")).collect();
+        assert_eq!(yes_now, yes_renamed);
+        let yes_root = music.join("Yes [AUD]");
+        assert!(app.status[&yes_root].0.contains("not rolled back"));
+        // The two others: as at first, but for their rollback result on the show folder.
+        assert!(app.status.remove(&music.join("Tesla [sbd]")).unwrap().0.contains("given back its former name"));
+        // Concert/AUDIO: the result goes on the folder renamed, Concert (not a row: E4 defect, fixed apart).
+        assert!(app.status.remove(&music.join("Concert")).unwrap().0.contains("given back its former name"));
+        app.status.remove(&yes_root);
+        let back: Vec<String> = rows_state(&app).into_iter().filter(|l| !l.contains("Yes")).collect();
+        let first: Vec<String> = before.into_iter().filter(|l| !l.contains("Yes")).collect();
+        assert_eq!(back, first);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
