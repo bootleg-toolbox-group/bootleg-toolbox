@@ -447,6 +447,9 @@ pub enum Op {
     ExtractAudio(Vec<(PathBuf, usize)>),
     /// Gives these shows of an undo journal run back as they were.
     Rollback { run: PathBuf, shows: Vec<usize> },
+    /// Renames show folders (Folder tags), with their checksum files when `checksums`; the
+    /// names are checked again first (`folderrename::plan`).
+    FolderTags { requests: Vec<crate::folderrename::Request>, checksums: bool },
     /// A share card (PNG) for each of these shows, in its folder.
     ShareCard(Vec<crate::sharecard::Card>),
     /// Follow-up of a conversion to FLAC (the choices of its window).
@@ -497,6 +500,7 @@ impl Op {
             Op::Setlist => "Getting setlists from setlist.fm",
             Op::ExtractAudio(_) => "Extracting audio",
             Op::Rollback { .. } => "Rolling back tagging",
+            Op::FolderTags { .. } => "Renaming show folders",
             Op::AfterFlac { .. } => "Tidying up after the conversion",
             Op::ShareCard(_) => "Making share cards",
         }
@@ -525,6 +529,7 @@ impl Op {
             Op::Setlist => "Setlist",
             Op::ExtractAudio(_) => "Extract audio",
             Op::Rollback { .. } => "Undo tagging",
+            Op::FolderTags { .. } => "Folder tags",
             Op::AfterFlac { .. } => "After FLAC",
             Op::ShareCard(_) => "Share card",
         }
@@ -656,6 +661,7 @@ pub fn spawn(op: Op, shows: Vec<Show>, files: Vec<PathBuf>, opt: Options, tx: Se
                 Op::Setlist => op_setlist(&ctx, &shows),
                 Op::ExtractAudio(tracks) => op_extract_audio(&ctx, tracks),
                 Op::Rollback { run, shows } => op_rollback(&ctx, crate::undo::dir().as_deref(), run, shows),
+                Op::FolderTags { requests, checksums } => op_folder_tags(&ctx, crate::undo::dir(), requests, *checksums),
                 Op::ShareCard(cards) => op_share_card(&ctx, cards),
                 Op::AfterFlac { roots, sources, trash_sources, trash_checksums, create_ffp } => {
                     op_after_flac(&ctx, roots, sources, *trash_sources, trash_checksums, *create_ffp)
@@ -2634,6 +2640,48 @@ pub fn setlist_outcome(root: &Path, show: &crate::setlistfm::Show) -> (String, L
         Ok(None) => ("Setlist file there already".into(), Level::Info, String::new(), Some(false)),
         Err(e) => (format!("Setlist not written: {e}"), Level::Error, String::new(), None),
     }
+}
+
+/// Folder tags: checks the names again, renames each folder (journal in `dir` first), then for
+/// each the list follows (`Msg::Moved`) and its row gets the result (`Msg::FolderStatus`).
+pub(crate) fn op_folder_tags(ctx: &Ctx, dir: Option<PathBuf>, requests: &[crate::folderrename::Request], checksums: bool) -> String {
+    use crate::folderrename::{apply, plan, Applied};
+    let plans = plan(requests, cfg!(windows), checksums);
+    ctx.add_total(plans.len());
+    let mut undo = crate::undo::Recorder::in_dir(dir, crate::undo::RunKind::FolderTags);
+    let applied = apply(&plans, &mut undo);
+    undo.finish();
+    let mut renamed = 0;
+    for (p, done) in plans.iter().zip(&applied) {
+        ctx.advance(1);
+        let (old, new) = (file_name(&p.target), file_name(&p.new));
+        let (text, level, at) = match done {
+            Applied::Renamed { checksums } => {
+                ctx.moved(&p.target, &p.new);
+                renamed += 1;
+                let files = if *checksums > 0 { format!(", {}", plural(*checksums, "checksum file", "checksum files")) } else { String::new() };
+                (format!("{old} → {new}{files}"), Level::Ok, &p.new)
+            }
+            Applied::Skipped => match &p.refusal {
+                Some(refusal) => (format!("{old}: {}", refusal.message()), Level::Error, &p.target),
+                None => continue, // already named so
+            },
+            Applied::NotRenamed(why) => (format!("{old}: {why}"), Level::Error, &p.target),
+            Applied::Partly(why) => {
+                // The folder stays renamed, as the undo journal says.
+                ctx.moved(&p.target, &p.new);
+                (format!("{old}: {why}"), Level::Error, &p.new)
+            }
+        };
+        ctx.log(text.clone(), level);
+        if matches!(done, Applied::Renamed { .. }) {
+            for w in &p.warnings {
+                ctx.log(format!("{new}: {}", w.message()), Level::Warn);
+            }
+        }
+        ctx.folder_status(at, text, level);
+    }
+    format!("{} renamed.", plural(renamed, "folder", "folders"))
 }
 
 /// Rolls back shows of an undo journal run (Tag and rename or Folder tags; journals in `dir`),

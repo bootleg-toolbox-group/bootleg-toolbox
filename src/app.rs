@@ -78,6 +78,9 @@ const EXTRACT_TIP: &str = "Extract one audio track of each selected DVD title or
 const SHARE_TIP: &str = "Make a picture (PNG, 1200 × 630) of each selected show to post with it: the show, its format and \
      source, the checks run on it in this session (checksums, decode test, Lossless?, Speed?, SBE) and a spectrogram of its longest \
      track. Saved in the show folder.";
+const FOLDER_TAGS_TIP: &str = "Add, change or remove the Source, Quality and lossy state tags at the end of the names of the selected show folders ([SBD] [EX] [LOSSY]). A preview comes first; Undo tagging gives the former names back.";
+const REMOVE_TAGS_TIP: &str = "Take the Source, Quality and lossy state tags out of the names of the selected show folders; other brackets are kept. A preview comes first.";
+const CHECKSUMS_TOO_TIP: &str = "The .ffp, .md5, .st5 and .sfv files named after the folder take its new name; their content is not changed.";
 const UNDO_TIP: &str = "Give shows changed by Tag and rename back their former tags, names and checksum files.";
 
 /// "Tag and rename from info file": what will be written, open for corrections.
@@ -1028,6 +1031,8 @@ enum Action {
     Click { index: usize, ctrl: bool, shift: bool },
     RightClick(usize),
     UndoTagging,
+    /// The Folder tags window ("Remove folder tags" when `remove`).
+    FolderTags { remove: bool },
     Toggle(PathBuf),
     OpenFolder(PathBuf),
     CopyFfp,
@@ -1229,6 +1234,11 @@ pub struct App {
     /// The report and spectrogram windows of files whose show folder was renamed: their path
     /// now, and the one their window was opened with (the window stays the same).
     window_ids: HashMap<PathBuf, PathBuf>,
+    /// The "Folder tags" window, and its "Add to the list" window.
+    folder_dialog: Option<FolderDialog>,
+    add_value: Option<AddValue>,
+    /// A value was added to a list from the Folder tags window: the settings are saved now.
+    save_soon: bool,
 }
 
 /// A drawn spectrogram, and the file's outline read on the way.
@@ -1315,6 +1325,205 @@ impl Move<'_> {
     fn tag_dialog(&self, d: &mut TagDialog) {
         self.show(&mut d.show);
         self.paths(d.infos.iter_mut().map(|(p, _)| p));
+    }
+}
+
+// ------------------------------------------------------------ Folder tags window (plan §6.1)
+
+/// What Lossless? proposes for a show (§2.2): a text in the window, never a choice made for the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Proposal {
+    /// A track without a Lossless? verdict.
+    NotAnalysed,
+    Nothing,
+    State(StateTag),
+}
+
+impl Proposal {
+    fn text(self) -> &'static str {
+        match self {
+            Proposal::NotAnalysed => "run Lossless? on the whole show first",
+            Proposal::Nothing => "none",
+            Proposal::State(s) => s.text(),
+        }
+    }
+}
+
+/// A show of the Folder tags window.
+#[derive(Clone, Debug)]
+struct FolderShow {
+    root: PathBuf,
+    /// The folder renamed (`folderrename::target_folder`).
+    target: PathBuf,
+    proposal: Proposal,
+    /// The badge when it comes from the free text of the name or from the info file: (kind, from the info file).
+    badge: Option<(String, bool)>,
+}
+
+/// The "Folder tags" window (or "Remove folder tags"): the choices, the shows, the preview.
+struct FolderDialog {
+    remove: bool,
+    shows: Vec<FolderShow>,
+    /// Tracks or discs selected without their show row: left out.
+    left_out: bool,
+    source: crate::foldertags::Edit<String>,
+    quality: crate::foldertags::Edit<String>,
+    state: crate::foldertags::Edit<StateTag>,
+    checksums: bool,
+    /// Folders the user unticked (a refused or unchanged one can never be ticked).
+    unticked: HashSet<PathBuf>,
+    /// The preview of the current choices, and what it was made for.
+    plans: Vec<crate::folderrename::Plan>,
+    planned: Option<(crate::foldertags::Change, bool)>,
+}
+
+/// "+ Add to the list…" from the Folder tags window.
+struct AddValue {
+    list: crate::foldertags::ListId,
+    text: String,
+    message: Option<String>,
+}
+
+use crate::foldertags::{Category, Change, Edit, StateTag};
+
+/// The tags of a category in a folder name as written, without brackets ("MTX"; "EX, VG+" for two).
+fn written_tags(name: &str, category: Category, lists: &crate::foldertags::FolderTagLists) -> Option<String> {
+    let groups: Vec<String> = crate::foldertags::parse(name, lists).of(category).map(|g| g.inner.trim().to_string()).collect();
+    (!groups.is_empty()).then(|| groups.join(", "))
+}
+
+/// What a choice of the window shows: "(unchanged)", or for one show the tag as written ("MTX (as now)",
+/// A8.17); "(none)"; a value.
+fn edit_label<T: AsRef<str>>(edit: &Edit<T>, as_now: Option<&str>) -> String {
+    match (edit, as_now) {
+        (Edit::Unchanged, Some(now)) => format!("{now} (as now)"),
+        (Edit::Unchanged, None) => "(unchanged)".into(),
+        (Edit::Remove, _) => "(none)".into(),
+        (Edit::Set(v), _) => v.as_ref().to_string(),
+    }
+}
+
+impl AsRef<str> for StateTag {
+    fn as_ref(&self) -> &str {
+        self.text()
+    }
+}
+
+impl FolderDialog {
+    /// The window for these shows: every choice "as now" (a simple OK renames nothing, A8.17,
+    /// A8.18), or every tag taken out for "Remove folder tags".
+    fn new(shows: Vec<FolderShow>, left_out: bool, remove: bool) -> FolderDialog {
+        let edit = |remove: bool| if remove { Edit::Remove } else { Edit::Unchanged };
+        FolderDialog {
+            remove,
+            shows,
+            left_out,
+            source: edit(remove),
+            quality: edit(remove),
+            state: if remove { Edit::Remove } else { Edit::Unchanged },
+            checksums: true,
+            unticked: HashSet::new(),
+            plans: Vec::new(),
+            planned: None,
+        }
+    }
+
+    fn change(&self) -> Change {
+        Change { source: self.source.clone(), quality: self.quality.clone(), state: self.state.clone() }
+    }
+
+    /// The name of a folder with the choices.
+    fn new_name(&self, target: &Path, lists: &crate::foldertags::FolderTagLists) -> String {
+        crate::foldertags::compose(&crate::foldertags::parse(&file_name(target), lists), &self.change(), lists)
+    }
+
+    /// One request per show, each folder once.
+    fn requests(&self, lists: &crate::foldertags::FolderTagLists) -> Vec<crate::folderrename::Request> {
+        let mut out: Vec<crate::folderrename::Request> = Vec::new();
+        for show in &self.shows {
+            if !out.iter().any(|r| r.target == show.target) {
+                out.push(crate::folderrename::Request { target: show.target.clone(), name: self.new_name(&show.target, lists) });
+            }
+        }
+        out
+    }
+
+    /// The preview, checked again when a choice changed (`folderrename::plan`, nothing written).
+    fn refresh(&mut self, lists: &crate::foldertags::FolderTagLists) {
+        let key = (self.change(), self.checksums);
+        if self.planned.as_ref() != Some(&key) {
+            self.plans = crate::folderrename::plan(&self.requests(lists), cfg!(windows), self.checksums);
+            self.planned = Some(key);
+        }
+    }
+
+    /// The preview must be made again (a list or a folder changed).
+    fn stale(&mut self) {
+        self.planned = None;
+    }
+
+    fn ticked(&self, plan: &crate::folderrename::Plan) -> bool {
+        plan.renames() && !self.unticked.contains(&plan.target)
+    }
+
+    /// Ticks or unticks a folder; a refused or unchanged one stays unticked.
+    fn tick(&mut self, target: &Path, on: bool) {
+        if self.plans.iter().any(|p| p.target == target && p.renames()) {
+            if on {
+                self.unticked.remove(target);
+            } else {
+                self.unticked.insert(target.to_path_buf());
+            }
+        }
+    }
+
+    /// What "Rename" renames: the ticked folders of the preview.
+    fn to_rename(&self) -> Vec<crate::folderrename::Request> {
+        self.plans.iter().filter(|p| self.ticked(p)).map(|p| crate::folderrename::Request { target: p.target.clone(), name: file_name(&p.new) }).collect()
+    }
+
+    /// One show: its tags as written, for "X (as now)".
+    fn as_now(&self, category: Category, lists: &crate::foldertags::FolderTagLists) -> Option<String> {
+        match self.shows.as_slice() {
+            [one] => written_tags(&file_name(&one.target), category, lists),
+            _ => None,
+        }
+    }
+
+    /// "Proposed by Lossless?:" for the whole selection (P4).
+    fn proposal(&self) -> String {
+        let first = self.shows.first().map(|s| s.proposal);
+        if self.shows.iter().all(|s| Some(s.proposal) == first) {
+            first.map_or("none", Proposal::text).to_string()
+        } else {
+            "differs from show to show".into()
+        }
+    }
+
+    /// A8.18: one show without a Source tag of the list, whose badge comes from the free text of
+    /// its name or from its info file.
+    fn hint(&self, lists: &crate::foldertags::FolderTagLists) -> Option<String> {
+        let [one] = self.shows.as_slice() else { return None };
+        if crate::foldertags::source_tag(&file_name(&one.target), lists).is_some() {
+            return None;
+        }
+        one.badge.as_ref().map(|(kind, info)| format!("Found in the {}: {kind}", if *info { "info file" } else { "name" }))
+    }
+}
+
+/// The texts of a preview note (`foldertags::notes`).
+fn note_text(note: &crate::foldertags::Note) -> String {
+    use crate::foldertags::Note;
+    match note {
+        Note::KeptAsIs(groups) => format!("Kept as is: {}", groups.join(" ")),
+        Note::Duplicate { category, groups, kept } => {
+            let count = if groups.len() == 2 { "Two".to_string() } else { groups.len().to_string() };
+            let what = if *kept { "both kept" } else { "replaced by the one chosen" };
+            let what = if *kept && groups.len() > 2 { "all kept" } else { what };
+            format!("{count} {} tags: {}, {what}", category.name(), groups.join(" "))
+        }
+        Note::NameSays(kind) => format!("The name already says {kind} outside the tags: nothing taken out"),
+        Note::NumberedSource(group) => format!("{group} kept as is (a numbered source)"),
     }
 }
 
@@ -1458,68 +1667,71 @@ struct Spectrogram {
 impl App {
     /// The application with these settings and an empty list, before any window exists.
     fn blank(opt: Options) -> App {
-    App {
-        opt,
-        roots: Vec::new(),
-        excluded: HashSet::new(),
-        shows: Vec::new(),
-        info: HashMap::new(),
-        status: HashMap::new(),
-        missing: HashMap::new(),
-        source: HashMap::new(),
-        collapsed: HashSet::new(),
-        selected: HashSet::new(),
-        anchor: None,
-        drag_select: None,
-        log: vec![(format!("{APP_NAME} {APP_VERSION} ready."), Level::Ok)],
-        running: None,
-        flash: None,
-        settings: None,
-        edit_lists: None,
-        reset_note: false,
-        about: false,
-        help: false,
-        info_choice: None,
-        tag_dialog: None,
-        setlist_choices: Vec::new(),
-        extract_dialog: None,
-        undo_dialog: None,
-        tag_batch: None,
-        window_level_set: false,
-        dialog: None,
-        parent: None,
-        title: String::new(),
-        menu_open: false,
-        spectrograms: Vec::new(),
-        reports: HashMap::new(),
-        open_reports: Vec::new(),
-        speed: HashMap::new(),
-        fit_columns: true,
-        converted: None,
-        float_pending: None,
-        float_dialog: None,
-        pending_torrents: None,
-        media_windows: Vec::new(),
-        after_flac: None,
-        clipboard: None,
-        update_check: None,
-        newer_version: None,
-        filter: None,
-        toasts: Vec::new(),
-        toasts_made: 0,
-        results_of: None,
-        checked: HashMap::new(),
-        bottom_top: f32::INFINITY,
-        lineage: HashMap::new(),
-        quality: HashMap::new(),
-        list_bytes: 0,
-        fresh: HashMap::new(),
-        banner: None,
-        waves: HashMap::new(),
-        plots: HashMap::new(),
-        pending_share: None,
-        window_ids: HashMap::new(),
-    }
+        App {
+            opt,
+            roots: Vec::new(),
+            excluded: HashSet::new(),
+            shows: Vec::new(),
+            info: HashMap::new(),
+            status: HashMap::new(),
+            missing: HashMap::new(),
+            source: HashMap::new(),
+            collapsed: HashSet::new(),
+            selected: HashSet::new(),
+            anchor: None,
+            drag_select: None,
+            log: vec![(format!("{APP_NAME} {APP_VERSION} ready."), Level::Ok)],
+            running: None,
+            flash: None,
+            settings: None,
+            edit_lists: None,
+            reset_note: false,
+            about: false,
+            help: false,
+            info_choice: None,
+            tag_dialog: None,
+            setlist_choices: Vec::new(),
+            extract_dialog: None,
+            undo_dialog: None,
+            tag_batch: None,
+            window_level_set: false,
+            dialog: None,
+            parent: None,
+            title: String::new(),
+            menu_open: false,
+            spectrograms: Vec::new(),
+            reports: HashMap::new(),
+            open_reports: Vec::new(),
+            speed: HashMap::new(),
+            fit_columns: true,
+            converted: None,
+            float_pending: None,
+            float_dialog: None,
+            pending_torrents: None,
+            media_windows: Vec::new(),
+            after_flac: None,
+            clipboard: None,
+            update_check: None,
+            newer_version: None,
+            filter: None,
+            toasts: Vec::new(),
+            toasts_made: 0,
+            results_of: None,
+            checked: HashMap::new(),
+            bottom_top: f32::INFINITY,
+            lineage: HashMap::new(),
+            quality: HashMap::new(),
+            list_bytes: 0,
+            fresh: HashMap::new(),
+            banner: None,
+            waves: HashMap::new(),
+            plots: HashMap::new(),
+            pending_share: None,
+            window_ids: HashMap::new(),
+            folder_dialog: None,
+            add_value: None,
+            save_soon: false,
+        }
     }
 
     fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>) -> Self {
@@ -1965,6 +2177,14 @@ impl App {
         if let Some((Dialog::SaveSpectrogram(p), _)) = &mut self.dialog {
             m.path(p);
         }
+        if let Some(d) = &mut self.folder_dialog {
+            for show in &mut d.shows {
+                m.path(&mut show.root);
+                m.path(&mut show.target);
+            }
+            d.unticked = d.unticked.drain().map(|p| m.of(&p).unwrap_or(p)).collect();
+            d.stale();
+        }
         // The task that renames: what it still sends names the new paths.
         if let Some(r) = &mut self.running {
             m.paths(&mut r.open_after);
@@ -2258,7 +2478,7 @@ impl App {
         }
         self.missing.clear();
         let without_files = match &op {
-            Op::TorrentCheck(_) | Op::Rollback { .. } => true,
+            Op::TorrentCheck(_) | Op::Rollback { .. } | Op::FolderTags { .. } => true,
             Op::MediaInfo(dvds) => !dvds.is_empty(),
             _ => false,
         };
@@ -3442,6 +3662,229 @@ impl App {
         }
     }
 
+    /// Opens the Folder tags window for the selected show rows (whole shows only).
+    fn open_folder_dialog(&mut self, remove: bool) {
+        if self.running.is_some() {
+            return;
+        }
+        let picked: Vec<Show> = self.shows.iter().filter(|s| self.selected.contains(&s.root)).cloned().collect();
+        if picked.is_empty() {
+            self.flash("Select the show rows whose folders to tag.");
+            return;
+        }
+        let left_out = self.selected.iter().any(|p| !picked.iter().any(|s| p.starts_with(&s.root)));
+        let shows = picked.iter().map(|s| self.folder_show(s)).collect();
+        let mut d = FolderDialog::new(shows, left_out, remove);
+        d.refresh(&self.opt.folder_tags);
+        self.folder_dialog = Some(d);
+    }
+
+    fn folder_show(&self, show: &Show) -> FolderShow {
+        let audio = |f: &&PathBuf| !crate::audio::Format::from_path(f).is_some_and(|fm| fm.video() || fm == crate::audio::Format::Vob);
+        let states: Vec<crate::report::LossyState> = show
+            .files
+            .iter()
+            .filter(audio)
+            .map(|f| self.reports.get(&(ReportKind::Lossless, f.clone())).map_or(crate::report::LossyState::NoVerdict, |r| r.lossy))
+            .collect();
+        let proposal = if states.is_empty() || states.contains(&crate::report::LossyState::NoVerdict) {
+            Proposal::NotAnalysed
+        } else {
+            crate::foldertags::propose_state(&states).map_or(Proposal::Nothing, Proposal::State)
+        };
+        FolderShow { root: show.root.clone(), target: crate::folderrename::target_folder(&show.root), proposal, badge: self.lineage.get(&show.root).cloned().flatten() }
+    }
+
+    fn folder_window(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.folder_dialog.take() else { return };
+        let lists = self.opt.folder_tags.clone();
+        let busy = self.running.is_some();
+        let (mut open, mut close, mut go) = (true, false, false);
+        let mut add = None;
+        let title = if d.remove { "Remove folder tags" } else { "Folder tags" };
+        egui::Window::new(title).collapsible(false).default_size([720.0, 520.0]).open(&mut open).show(ctx, |ui| {
+            let n = d.shows.len();
+            let left = if d.left_out { " (tracks and discs selected alone are left out)" } else { "" };
+            ui.label(format!("{} selected{left}", ops::plural(n, "show", "shows")));
+            ui.add_space(4.0);
+            egui::Grid::new("folder tags choices").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
+                for (category, list) in [(Category::Source, crate::foldertags::ListId::Source), (Category::Quality, lists.quality_list())] {
+                    ui.label(category.name());
+                    let now = d.as_now(category, &lists);
+                    let edit = if category == Category::Source { &mut d.source } else { &mut d.quality };
+                    egui::ComboBox::from_id_salt(("folder tags", category.name())).width(200.0).selected_text(edit_label(edit, now.as_deref())).show_ui(ui, |ui| {
+                        ui.selectable_value(edit, Edit::Unchanged, edit_label::<String>(&Edit::Unchanged, now.as_deref()));
+                        ui.selectable_value(edit, Edit::Remove, "(none)");
+                        for value in lists.offered(list) {
+                            ui.selectable_value(edit, Edit::Set(value.to_string()), value);
+                        }
+                    });
+                    let tip = format!(
+                        "Add a value to the {} list of the settings, then choose it. The value stays in the settings even if you cancel this window.",
+                        category.name()
+                    );
+                    if ui.button("+ Add to the list…").on_hover_text(tip).clicked() {
+                        add = Some(list);
+                    }
+                    ui.end_row();
+                    if category == Category::Source {
+                        if let Some(hint) = d.hint(&lists) {
+                            ui.label("");
+                            ui.label(RichText::new(hint).weak());
+                            ui.end_row();
+                        }
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("State");
+                ui.add_space(14.0);
+                ui.radio_value(&mut d.state, Edit::Remove, "none");
+                for tag in StateTag::ALL {
+                    ui.radio_value(&mut d.state, Edit::Set(tag), tag.text());
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(54.0);
+                let now = d.as_now(Category::State, &lists);
+                let unchanged = match now {
+                    Some(now) => format!("unchanged ({now})"),
+                    None => "unchanged".into(),
+                };
+                ui.radio_value(&mut d.state, Edit::Unchanged, unchanged);
+                ui.add_space(20.0);
+                ui.label(RichText::new(format!("Proposed by Lossless?: {}", d.proposal())).weak());
+            });
+            d.refresh(&lists);
+            ui.add_space(4.0);
+            egui::TopBottomPanel::bottom("folder tags buttons").show_inside(ui, |ui| {
+                ui.add_space(4.0);
+                let before = d.checksums;
+                ui.checkbox(&mut d.checksums, "Rename the checksum files too").on_hover_text(CHECKSUMS_TOO_TIP);
+                if d.checksums != before {
+                    d.refresh(&lists);
+                }
+                ui.label(colored(format!("⚠ {}", crate::folderrename::TORRENT_WARNING), Level::Warn));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let n = d.to_rename().len();
+                    let text = if n == 0 { "Nothing to rename".to_string() } else { format!("Rename {}", ops::plural(n, "folder", "folders")) };
+                    if ui.add_enabled(n > 0 && !busy, egui::Button::new(RichText::new(text).strong())).clicked() {
+                        go = true;
+                    }
+                    close = ui.button("Cancel").clicked();
+                    if busy {
+                        ui.label(RichText::new("Wait for the running task to finish.").weak());
+                    }
+                });
+            });
+            ui.separator();
+            ui.label(RichText::new("Preview").strong());
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let plans = d.plans.clone();
+                for plan in &plans {
+                    let proposal = d.shows.iter().find(|s| s.target == plan.target).map(|s| s.proposal);
+                    let mut on = d.ticked(plan);
+                    let name = file_name(&plan.target);
+                    let row = ui.add_enabled(plan.renames(), egui::Checkbox::new(&mut on, &name)).on_hover_text(plan.target.display().to_string());
+                    if row.changed() {
+                        d.tick(&plan.target, on);
+                    }
+                    ui.indent(("folder tags line", &plan.target), |ui| {
+                        if let Some(refusal) = &plan.refusal {
+                            ui.label(colored(refusal.message(), Level::Error));
+                        } else if plan.unchanged {
+                            ui.label(RichText::new("Already named so: nothing to do").weak());
+                        } else {
+                            ui.label(RichText::new(format!("→ {}", file_name(&plan.new))).weak());
+                        }
+                        let mut facts = Vec::new();
+                        if plan.renames() && !plan.checksums.is_empty() {
+                            facts.push(format!("with {}", ops::plural(plan.checksums.len(), "checksum file", "checksum files")));
+                        }
+                        if let Some(Proposal::State(state)) = proposal {
+                            facts.push(format!("Proposed by Lossless?: {}", state.text()));
+                        }
+                        if !facts.is_empty() {
+                            ui.label(RichText::new(facts.join(" · ")).weak());
+                        }
+                        if plan.renames() {
+                            let parsed = crate::foldertags::parse(&name, &lists);
+                            for note in crate::foldertags::notes(&parsed, &d.change(), &lists) {
+                                ui.label(RichText::new(note_text(&note)).weak());
+                            }
+                            for w in &plan.warnings {
+                                ui.label(colored(w.message(), Level::Warn));
+                            }
+                        }
+                    });
+                    ui.add_space(2.0);
+                }
+            });
+        });
+        if let Some(list) = add {
+            self.add_value = Some(AddValue { list, text: String::new(), message: None });
+        }
+        if go {
+            let requests = d.to_rename();
+            self.start(Op::FolderTags { requests, checksums: d.checksums }, Vec::new(), Vec::new(), false);
+            self.add_value = None;
+            return;
+        }
+        if open && !close {
+            self.folder_dialog = Some(d);
+        } else {
+            self.add_value = None;
+        }
+    }
+
+    /// "+ Add to the list…": the value goes into the settings at once (kept if the Folder tags window
+    /// is cancelled), then is chosen in the window.
+    fn add_value_window(&mut self, ctx: &egui::Context) {
+        let Some(mut a) = self.add_value.take() else { return };
+        let (mut open, mut close, mut added) = (true, false, None);
+        let name = match a.list {
+            crate::foldertags::ListId::Source => "Source",
+            crate::foldertags::ListId::Quality(_) => "Quality",
+        };
+        egui::Window::new(format!("Add to the {name} list")).collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            let field = ui.add(egui::TextEdit::singleline(&mut a.text).hint_text("New value").desired_width(220.0));
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if let Some(message) = &a.message {
+                ui.label(colored(message.clone(), Level::Warn));
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Add").clicked() || enter {
+                    match self.opt.folder_tags.add(a.list, &a.text) {
+                        Ok(()) => added = self.opt.folder_tags.list(a.list).last().map(|v| v.text.clone()),
+                        Err(refusal) => a.message = Some(refusal.message()),
+                    }
+                }
+                close = ui.button("Cancel").clicked();
+            });
+        });
+        if let Some(value) = added {
+            // Saved now; an open Settings window gets it too (its OK would otherwise take it out).
+            if let Some(draft) = &mut self.settings {
+                let _ = draft.folder_tags.add(a.list, &value);
+            }
+            self.save_soon = true;
+            self.lineage = self.shows.iter().map(|s| (s.root.clone(), ops::show_lineage(&s.root, &self.opt.folder_tags))).collect();
+            self.quality = self.shows.iter().map(|s| (s.root.clone(), show_quality(&s.root, &self.opt.folder_tags))).collect();
+            if let Some(d) = &mut self.folder_dialog {
+                match a.list {
+                    crate::foldertags::ListId::Source => d.source = Edit::Set(value),
+                    crate::foldertags::ListId::Quality(_) => d.quality = Edit::Set(value),
+                }
+                d.stale();
+            }
+            return;
+        }
+        if open && !close {
+            self.add_value = Some(a);
+        }
+    }
+
     fn open_undo_dialog(&mut self) {
         let runs: Vec<(PathBuf, crate::undo::Batch, u64)> = crate::undo::list().into_iter().map(|(run, batch)| {
             let size = crate::undo::size(&run);
@@ -3553,6 +3996,7 @@ impl App {
     fn menu_and_toolbar(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let busy = self.running.is_some();
         let has = !self.shows.is_empty();
+        let shows_picked = self.shows.iter().any(|s| self.selected.contains(&s.root));
         let scope = match (self.selected.is_empty(), self.filter.is_some()) {
             (true, true) => "the files shown (nothing selected)",
             (true, false) => "the whole list (nothing selected)",
@@ -3601,7 +4045,7 @@ impl App {
                     menu_open = true;
                     let kinds = self.checksum_kinds();
                     let trackers = tracker_entries(&self.opt);
-                    let menu = MenuCtx { busy, has, scope, kinds: &kinds, flac_level: self.opt.flac_level, trackers: &trackers, rules: MenuRules::ALL };
+                    let menu = MenuCtx { busy, has, scope, kinds: &kinds, flac_level: self.opt.flac_level, trackers: &trackers, rules: MenuRules::ALL, shows_picked };
                     // The groups of the toolbar, one after the other (a sub-menu would stay open over the entries below, egui 0.29).
                     let heading = |ui: &mut egui::Ui, text: &str| {
                         ui.label(RichText::new(text).size(10.5).family(crate::fonts::bold()).color(Palette::now().weak));
@@ -3732,7 +4176,7 @@ impl App {
                 let on = !busy && has;
                 let kinds = self.checksum_kinds();
                 let trackers = tracker_entries(&self.opt);
-                let menu = MenuCtx { busy, has, scope, kinds: &kinds, flac_level: self.opt.flac_level, trackers: &trackers, rules: MenuRules::ALL };
+                let menu = MenuCtx { busy, has, scope, kinds: &kinds, flac_level: self.opt.flac_level, trackers: &trackers, rules: MenuRules::ALL, shows_picked };
                 // Grouped by what the actions do to the files: Check reads, Edit corrects, Convert makes copies,
                 // Share prepares what goes to the trackers; shortcuts unchanged.
                 ui.add_enabled_ui(on, |ui| {
@@ -4357,7 +4801,7 @@ impl App {
                             let (rules, only_missing, single) = self.menu_rules(r, &path);
                             response.context_menu(|ui| fit_window(ui, |ui| {
                                 menu_open = true;
-                                let menu = MenuCtx { busy, has: true, scope: "the selection", kinds: &kinds, flac_level, trackers: &trackers, rules };
+                                let menu = MenuCtx { busy, has: true, scope: "the selection", kinds: &kinds, flac_level, trackers: &trackers, rules, shows_picked: rules.whole_shows };
                                 let on = !busy;
                                 let mut g = Groups::default();
                                 if !only_missing {
@@ -4376,6 +4820,9 @@ impl App {
                                         if has && single && menu_item(ui, true, text, "", "") {
                                             actions.push(Action::OpenReport(kind, path.clone()));
                                         }
+                                    }
+                                    if rules.whole_shows && menu_item(ui, on, "🏷 Folder tags...", "Ctrl+T", FOLDER_TAGS_TIP) {
+                                        actions.push(Action::FolderTags { remove: false });
                                     }
                                     g.next();
                                     if rules.show_files {
@@ -4853,6 +5300,7 @@ impl App {
                     }
                 }
                 Action::UndoTagging => self.open_undo_dialog(),
+                Action::FolderTags { remove } => self.open_folder_dialog(remove),
                 Action::CopyFfp => self.copy_ffp(ctx),
                 Action::CopyInfo => self.copy_info(ctx),
                 Action::TagInfo => self.open_tag_dialog(),
@@ -4953,6 +5401,7 @@ impl App {
                 if i.consume_key(Modifiers::COMMAND, Key::L) { actions.push(Action::Run(Op::Lossless)); }
                 if i.consume_key(Modifiers::COMMAND, Key::P) { actions.push(Action::Run(Op::Speed)); }
                 if i.consume_key(Modifiers::COMMAND, Key::I) { actions.push(Action::Run(Op::MediaInfo(Vec::new()))); }
+                if i.consume_key(Modifiers::COMMAND, Key::T) { actions.push(Action::FolderTags { remove: false }); }
                 if i.consume_key(Modifiers::COMMAND, Key::A) { actions.push(Action::SelectAll); }
                 if i.consume_key(Modifiers::NONE, Key::F10) { actions.push(Action::Run(Op::Torrent(Tracker::all(&self.opt)))); }
                 if i.consume_key(Modifiers::NONE, Key::Delete) { actions.push(Action::Remove); }
@@ -6278,6 +6727,8 @@ struct MenuCtx<'a> {
     flac_level: u8,
     trackers: &'a [(String, &'static str, Vec<Tracker>)],
     rules: MenuRules,
+    /// Show rows are selected: Folder tags can open.
+    shows_picked: bool,
 }
 
 /// Separators only between groups that have something in them.
@@ -6349,6 +6800,14 @@ fn edit_menu(ui: &mut egui::Ui, m: &MenuCtx, actions: &mut Vec<Action>) {
     if m.rules.whole_shows {
         g.item(ui);
         tag_button(ui, !on, actions);
+        let picked = on && m.shows_picked;
+        let why = if m.shows_picked { "" } else { "\nSelect show rows first." };
+        if menu_item(ui, picked, "🏷 Folder tags...", "Ctrl+T", &format!("{FOLDER_TAGS_TIP}{why}")) {
+            actions.push(Action::FolderTags { remove: false });
+        }
+        if menu_item(ui, picked, "Remove folder tags...", "", &format!("{REMOVE_TAGS_TIP}{why}")) {
+            actions.push(Action::FolderTags { remove: true });
+        }
     }
     // Always there: it works from the journal, not from the list.
     g.item(ui);
@@ -6484,6 +6943,14 @@ impl eframe::App for App {
         self.tag_batch_window(ctx);
         self.tag_window(ctx);
         self.undo_window(ctx);
+        self.folder_window(ctx);
+        self.add_value_window(ctx);
+        if std::mem::take(&mut self.save_soon) {
+            if let Some(storage) = frame.storage_mut() {
+                eframe::set_value(storage, "options", &self.opt);
+                storage.flush();
+            }
+        }
         self.setlist_window(ctx);
         self.extract_window(ctx);
         self.float_window(ctx);
@@ -7019,6 +7486,198 @@ mod tests {
         let back: Vec<String> = rows_state(&app).into_iter().filter(|l| !l.contains("Yes")).collect();
         let first: Vec<String> = before.into_iter().filter(|l| !l.contains("Yes")).collect();
         assert_eq!(back, first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------ Folder tags window (§6.1)
+
+    /// Every entry below `root`: its path from `root` ("/" separators), its bytes (None for a folder).
+    fn tree(root: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = e.path();
+                let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                if e.file_type().unwrap().is_dir() {
+                    out.insert(rel, None);
+                    stack.push(path);
+                } else {
+                    out.insert(rel, Some(std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        out
+    }
+
+    /// A folder of its own for a test in target/ (never /tmp), empty; its music folder, absolute.
+    fn folder_tags_dir(name: &str) -> (PathBuf, PathBuf) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("app-folder-tags-tests").join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let music = std::path::absolute(dir.join("music")).unwrap();
+        std::fs::create_dir_all(&music).unwrap();
+        (dir, music)
+    }
+
+    /// A show folder at `rel` under `music`: two tracks, an .ffp named after it.
+    fn make_tagged_show(music: &Path, rel: &str) -> PathBuf {
+        let root = music.join(rel);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("01.flac"), b"fLaC one").unwrap();
+        std::fs::write(root.join("02.flac"), b"fLaC two").unwrap();
+        let target = crate::folderrename::target_folder(&root);
+        std::fs::write(target.join(format!("{}.ffp", file_name(&target))), "01.flac:00\r\n02.flac:11\r\n").unwrap();
+        root
+    }
+
+    fn folder_show(root: &Path) -> FolderShow {
+        FolderShow { root: root.to_path_buf(), target: crate::folderrename::target_folder(root), proposal: Proposal::Nothing, badge: None }
+    }
+
+    /// A8.17: for one show, Source is "as now", shown with the tag as written; the two shows in
+    /// AUDIO folders give the value of their badge; OK as it is keeps the name.
+    #[test]
+    fn folder_tags_start_as_now() {
+        let mut lists = crate::foldertags::FolderTagLists::default();
+        lists.add(crate::foldertags::ListId::Source, "Webcast").unwrap();
+        for (root, shown) in [
+            ("/m/Rush - 1981-03-26 - Montreal [Matrix]", "Matrix"),
+            ("/m/Rush - 1981-03-26 - Montreal [MTX]", "MTX"),
+            ("/m/Concert [Webcast]/AUDIO", "Webcast"),
+            ("/m/Concert [IEM]/AUDIO", "IEM"),
+        ] {
+            let d = FolderDialog::new(vec![folder_show(Path::new(root))], false, false);
+            assert_eq!((&d.source, &d.quality, &d.state), (&Edit::Unchanged, &Edit::Unchanged, &Edit::Unchanged), "{root}");
+            let now = d.as_now(Category::Source, &lists);
+            assert_eq!(now.as_deref(), Some(shown), "{root}");
+            assert_eq!(edit_label(&d.source, now.as_deref()), format!("{shown} (as now)"));
+            let target = &d.shows[0].target;
+            assert_eq!(d.new_name(target, &lists), file_name(target), "{root}: OK as it is keeps the name");
+            if root.ends_with("AUDIO") {
+                assert_eq!(ops::show_lineage(Path::new(root), &lists).map(|b| b.0).as_deref(), Some(shown), "{root}: the badge says the same");
+            }
+        }
+        // Two Quality tags (A3); several shows: "(unchanged)".
+        let d = FolderDialog::new(vec![folder_show(Path::new("/m/Show [EX] [VG+]"))], false, false);
+        assert_eq!(edit_label(&d.quality, d.as_now(Category::Quality, &lists).as_deref()), "EX, VG+ (as now)");
+        let d = FolderDialog::new(vec![folder_show(Path::new("/m/A [SBD]")), folder_show(Path::new("/m/B [AUD]"))], false, false);
+        assert_eq!(edit_label(&d.source, d.as_now(Category::Source, &lists).as_deref()), "(unchanged)");
+        // A8.18: the badge of the free text or the info file is a hint, nothing chosen.
+        let mut one = folder_show(Path::new("/m/Show 1987 (SBD)"));
+        one.badge = Some(("SBD".into(), false));
+        let d = FolderDialog::new(vec![one.clone()], false, false);
+        assert_eq!(d.hint(&lists).as_deref(), Some("Found in the name: SBD"));
+        assert_eq!(d.source, Edit::Unchanged);
+        one.badge = Some(("AUD".into(), true));
+        assert_eq!(FolderDialog::new(vec![one], false, false).hint(&lists).as_deref(), Some("Found in the info file: AUD"));
+        let mut tagged = folder_show(Path::new("/m/Show [SBD]"));
+        tagged.badge = Some(("SBD".into(), false));
+        assert_eq!(FolderDialog::new(vec![tagged], false, false).hint(&lists), None);
+    }
+
+    /// OK without changing anything: no folder to rename, nothing written.
+    #[test]
+    fn folder_tags_ok_as_it_is_renames_nothing() {
+        let (dir, music) = folder_tags_dir("as-it-is");
+        let roots = [make_tagged_show(&music, "Rush [MTX] [EX]"), make_tagged_show(&music, "Concert [IEM]/AUDIO"), make_tagged_show(&music, "Plain")];
+        let before = tree(&music);
+        let lists = crate::foldertags::FolderTagLists::default();
+        for shows in [vec![folder_show(&roots[0])], vec![folder_show(&roots[1])], roots.iter().map(|r| folder_show(r)).collect()] {
+            let mut d = FolderDialog::new(shows, false, false);
+            d.refresh(&lists);
+            assert!(d.plans.iter().all(|p| p.unchanged && p.refusal.is_none()), "{:?}", d.plans);
+            assert!(d.to_rename().is_empty());
+        }
+        assert_eq!(tree(&music), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refused folder is unticked and cannot be ticked; the others can be unticked and ticked again.
+    #[test]
+    fn folder_tags_refused_show_stays_unticked() {
+        let (dir, music) = folder_tags_dir("refused");
+        let a = make_tagged_show(&music, "A");
+        make_tagged_show(&music, "A [SBD]");
+        let b = make_tagged_show(&music, "B");
+        let lists = crate::foldertags::FolderTagLists::default();
+        let mut d = FolderDialog::new(vec![folder_show(&a), folder_show(&b)], false, false);
+        d.source = Edit::Set("SBD".into());
+        d.refresh(&lists);
+        let plan_a = d.plans.iter().find(|p| p.target == a).unwrap().clone();
+        assert_eq!(plan_a.refusal, Some(crate::folderrename::Refusal::TargetExists));
+        assert!(!d.ticked(&plan_a));
+        d.tick(&a, true);
+        assert!(!d.ticked(&plan_a));
+        assert_eq!(d.to_rename(), [crate::folderrename::Request { target: b.clone(), name: "B [SBD]".into() }]);
+        d.tick(&b, false);
+        assert!(d.to_rename().is_empty());
+        d.tick(&b, true);
+        assert_eq!(d.to_rename().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Remove folder tags: only the tags of the lists go; unknown brackets and the MP3 suffix stay.
+    #[test]
+    fn remove_folder_tags_keeps_unknown_brackets() {
+        let lists = crate::foldertags::FolderTagLists::default();
+        for (name, after) in [
+            ("Show [SBD] [24-96] [EX] [LOSSY] [MP3 V0]", "Show [24-96] [MP3 V0]"),
+            ("Show [Matrix] [AUD1] [VG+] [PART LOSSY]", "Show [AUD1]"),
+            ("Show [24-96]", "Show [24-96]"),
+        ] {
+            let root = Path::new("/m").join(name);
+            let d = FolderDialog::new(vec![folder_show(&root)], false, true);
+            assert_eq!((&d.source, &d.quality, &d.state), (&Edit::Remove, &Edit::Remove, &Edit::Remove));
+            assert_eq!(d.new_name(&root, &lists), after, "{name}");
+        }
+    }
+
+    /// End to end on copies in target/: the window's choices renamed by the task (`Msg::Moved` then
+    /// `Msg::FolderStatus` for each folder, the list not read again), then Undo tagging gives every
+    /// byte back as it was.
+    #[test]
+    fn folder_tags_rename_then_roll_back_byte_for_byte() {
+        let (dir, music) = folder_tags_dir("round-trip");
+        let undo_dir = dir.join("undo");
+        let roots = [make_tagged_show(&music, "Tesla - 1987-03-14 - La Crosse [sbd]"), make_tagged_show(&music, "Concert/AUDIO")];
+        std::fs::write(music.join("Concert").join("info.txt"), "Concert\n").unwrap();
+        let before = tree(&music);
+        let lists = crate::foldertags::FolderTagLists::default();
+        let mut d = FolderDialog::new(roots.iter().map(|r| folder_show(r)).collect(), false, false);
+        d.source = Edit::Set("SBD".into());
+        d.quality = Edit::Set("EX".into());
+        d.state = Edit::Set(StateTag::PartLossy);
+        d.refresh(&lists);
+        let requests = d.to_rename();
+        assert_eq!(requests.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Tesla - 1987-03-14 - La Crosse [SBD] [EX] [PART LOSSY]", "Concert [SBD] [EX] [PART LOSSY]"]);
+        let (tx, rx) = mpsc::channel();
+        let ctx = ops::Ctx::for_tests(tx);
+        assert_eq!(ops::op_folder_tags(&ctx, Some(undo_dir.clone()), &requests, d.checksums), "2 folders renamed.");
+        assert!(!ctx.rescans());
+        let kinds: Vec<String> = rx
+            .try_iter()
+            .filter_map(|m| match m {
+                Msg::Moved { new, .. } => Some(format!("moved {}", file_name(&new))),
+                Msg::FolderStatus { folder, level, .. } => Some(format!("status {} {level:?}", file_name(&folder))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "moved Tesla - 1987-03-14 - La Crosse [SBD] [EX] [PART LOSSY]",
+                "status Tesla - 1987-03-14 - La Crosse [SBD] [EX] [PART LOSSY] Ok",
+                "moved Concert [SBD] [EX] [PART LOSSY]",
+                "status Concert [SBD] [EX] [PART LOSSY] Ok",
+            ]
+        );
+        let renamed = music.join("Tesla - 1987-03-14 - La Crosse [SBD] [EX] [PART LOSSY]");
+        assert!(renamed.join("Tesla - 1987-03-14 - La Crosse [SBD] [EX] [PART LOSSY].ffp").is_file());
+        assert_ne!(tree(&music), before);
+        let run = std::fs::read_dir(&undo_dir).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir()).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        ops::op_rollback(&ops::Ctx::for_tests(tx), Some(&undo_dir), &run, &[0, 1]);
+        assert_eq!(tree(&music), before, "every byte and name back as it was");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
