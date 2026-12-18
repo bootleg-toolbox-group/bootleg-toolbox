@@ -444,7 +444,7 @@ fn explained_errors() {
     assert_eq!(explain_for(Some(30), false, "Show", "x"), "The disk or folder is read-only: Show was not renamed");
     assert_eq!(explain_for(Some(19), true, "Show", "x"), "The disk or folder is read-only: Show was not renamed");
     for code in [5, 32] {
-        assert_eq!(explain_for(Some(code), true, "Show", "x"), "Show is in use (an Explorer window, a player or a command prompt?): close it and try again");
+        assert_eq!(explain_for(Some(code), true, "Show", "x"), "Show is in use (an Explorer window, a player or a command prompt?): not renamed; close it and try again");
     }
     assert_eq!(explain_for(Some(32), false, "Show", "Broken pipe"), "Show was not renamed: Broken pipe");
     assert_eq!(explain_for(None, true, "Show", "odd"), "Show was not renamed: odd");
@@ -525,4 +525,23 @@ fn the_folder_that_names_the_show() {
     assert_eq!(target_folder(&v1), v1);
     assert_eq!(target_folder(&v2), v2);
     done(&dir);
+}
+
+/// Every refusal of the preview says the folder is not renamed.
+#[test]
+fn every_refusal_says_not_renamed() {
+    for r in [
+        Refusal::NotFound,
+        Refusal::Conflict(vec!["A [SBD]".into(), "A [AUD]".into()]),
+        Refusal::BadName,
+        Refusal::NotForWindows,
+        Refusal::NameTooLong(300),
+        Refusal::PathTooLong(270),
+        Refusal::TargetExists,
+    ] {
+        assert!(r.message().ends_with(": not renamed"), "{r:?}: {}", r.message());
+    }
+    for code in [5, 32] {
+        assert!(explain_for(Some(code), true, "Show", "x").contains("not renamed"));
+    }
 }

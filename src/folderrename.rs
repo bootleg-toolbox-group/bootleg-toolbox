@@ -74,7 +74,7 @@ pub enum Refusal {
 impl Refusal {
     pub fn message(&self) -> String {
         match self {
-            Refusal::NotFound => "the folder is not there any more".into(),
+            Refusal::NotFound => "the folder is not there any more: not renamed".into(),
             Refusal::Conflict(names) => format!("the selected shows ask different names for this folder ({}): not renamed", names.join(", ")),
             Refusal::BadName => "this name cannot be used for a folder: not renamed".into(),
             Refusal::NotForWindows => "this name cannot be used on Windows (it ends with a dot or a space): not renamed".into(),
@@ -290,7 +290,7 @@ pub fn explain_for(code: Option<i32>, windows: bool, folder: &str, text: &str) -
         // ERROR_WRITE_PROTECT; EPERM, EACCES, EROFS.
         (true, Some(19)) | (false, Some(1 | 13 | 30)) => format!("The disk or folder is read-only: {folder} was not renamed"),
         // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION.
-        (true, Some(5 | 32)) => format!("{folder} is in use (an Explorer window, a player or a command prompt?): close it and try again"),
+        (true, Some(5 | 32)) => format!("{folder} is in use (an Explorer window, a player or a command prompt?): not renamed; close it and try again"),
         _ => format!("{folder} was not renamed: {text}"),
     }
 }

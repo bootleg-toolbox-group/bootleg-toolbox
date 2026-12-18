@@ -3764,7 +3764,7 @@ impl App {
                 if d.checksums != before {
                     d.refresh(&lists);
                 }
-                ui.label(colored(format!("⚠ {}", crate::folderrename::TORRENT_WARNING), Level::Warn));
+                ui.label(colored(format!("⚠ {}", crate::folderrename::TORRENT_WARNING), Level::Error));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let n = d.to_rename().len();
@@ -3814,7 +3814,7 @@ impl App {
                                 ui.label(RichText::new(note_text(&note)).weak());
                             }
                             for w in &plan.warnings {
-                                ui.label(colored(w.message(), Level::Warn));
+                                ui.label(colored(format!("⚠ {}", w.message()), Level::Error));
                             }
                         }
                     });
