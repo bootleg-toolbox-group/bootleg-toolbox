@@ -492,8 +492,11 @@ fn lineage_colours(kind: &str, dark: bool) -> (Color32, Color32) {
         ("DAT", true) => (rgb(23, 58, 53), rgb(163, 219, 210)),
         ("MTX", false) => (rgb(236, 235, 245), rgb(63, 58, 120)),
         ("MTX", true) => (rgb(44, 42, 80), rgb(195, 191, 240)),
-        (_, false) => (rgb(242, 227, 204), rgb(122, 62, 6)),
-        (_, true) => (rgb(74, 46, 18), rgb(242, 201, 149)),
+        ("AUD", false) => (rgb(242, 227, 204), rgb(122, 62, 6)),
+        ("AUD", true) => (rgb(74, 46, 18), rgb(242, 201, 149)),
+        // IEM and the values added to the Source list: neutral.
+        (_, false) => (rgb(232, 232, 230), rgb(68, 68, 66)),
+        (_, true) => (rgb(58, 58, 56), rgb(214, 214, 210)),
     }
 }
 
@@ -578,20 +581,6 @@ fn clock_cell(ui: &mut egui::Ui, text: RichText, font: egui::FontId, tip: String
     let used = width(text.text());
     ui.add_space((slot - used).max(0.0));
     ui.label(text.font(font)).on_hover_text(tip);
-}
-
-/// The recording source of a show: from its folder name, else from the "Source:" lines of
-/// its info file (true).
-fn show_lineage(root: &Path) -> Option<(&'static str, bool)> {
-    if let Some(kind) = crate::files::lineage(&crate::files::show_name(root)) {
-        return Some((kind, false));
-    }
-    ops::info_candidates(root)
-        .iter()
-        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() < 1 << 20))
-        .take(3)
-        .find_map(|p| crate::files::read_text(p).ok().and_then(|text| crate::files::lineage_of_info(&text)))
-        .map(|kind| (kind, true))
 }
 
 /// The cassette of the welcome screen and of the drop frame, drawn in a 100 × 64 box scaled
@@ -1217,7 +1206,7 @@ pub struct App {
     /// Top of the status bar and log: the notifications sit just above.
     bottom_top: f32,
     /// The recording source of each show (SBD, AUD...) and whether its info file gave it.
-    lineage: HashMap<PathBuf, Option<(&'static str, bool)>>,
+    lineage: HashMap<PathBuf, Option<(String, bool)>>,
     /// The size of the files of the list (its summary in the toolbar).
     list_bytes: u64,
     /// When files and shows got their result from a task: their rows glow for a moment.
@@ -1766,7 +1755,7 @@ impl App {
         self.list_bytes = self.shows.iter().flat_map(|s| &s.files).filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
         for show in &self.shows {
             if !self.lineage.contains_key(&show.root) {
-                self.lineage.insert(show.root.clone(), show_lineage(&show.root));
+                self.lineage.insert(show.root.clone(), ops::show_lineage(&show.root, &self.opt.folder_tags));
             }
         }
         // Shows arrive unfolded, track titles visible, unless the collapsed view is on; only
@@ -2026,7 +2015,7 @@ impl App {
             root: show.root.clone(),
             artist,
             when_where,
-            lineage: self.lineage.get(&show.root).copied().flatten().map(|(kind, _)| kind),
+            lineage: self.lineage.get(&show.root).cloned().flatten().map(|(kind, _)| kind),
             facts,
             checks,
             label,
@@ -4363,15 +4352,17 @@ impl App {
                         let (fill, ink) = lineage_colours(kind, DARK_THEME.load(Ordering::Relaxed));
                         let size = if self.opt.compact { 10.0 } else { 11.0 };
                         let whence = if *from_info { "its info file" } else { "the folder name" };
-                        let what = match *kind {
-                            "SBD" => "soundboard",
-                            "AUD" => "audience",
-                            "MTX" => "matrix (soundboard and audience mixed)",
-                            "FM" => "FM broadcast",
-                            "Pre-FM" => "pre-FM (the feed before broadcast)",
-                            _ => "DAT master",
+                        let what = match kind.as_str() {
+                            "SBD" => "soundboard".to_string(),
+                            "AUD" => "audience".to_string(),
+                            "MTX" => "matrix (soundboard and audience mixed)".to_string(),
+                            "FM" => "FM broadcast".to_string(),
+                            "Pre-FM" => "pre-FM (the feed before broadcast)".to_string(),
+                            "DAT" => "DAT master".to_string(),
+                            "IEM" => "IEM (in-ear monitor mix)".to_string(),
+                            _ => format!("{kind} (a value of your Source list)"),
                         };
-                        pill(ui, kind.to_string(), egui::FontId::new(size, crate::fonts::bold()), fill, ink)
+                        pill(ui, kind.clone(), egui::FontId::new(size, crate::fonts::bold()), fill, ink)
                             .on_hover_text(format!("Recording source, as {whence} says: {what}"));
                     }
                     let parent_is_show = show.root.parent().is_some_and(|p| self.shows.iter().any(|s| s.root == p))
@@ -5036,6 +5027,10 @@ impl App {
                         draft.shell_integration = !draft.shell_integration;
                     }
                 }
+            }
+            if draft.folder_tags != self.opt.folder_tags {
+                // The badges read the Source list: read again with the new one.
+                self.lineage = self.shows.iter().map(|s| (s.root.clone(), ops::show_lineage(&s.root, &draft.folder_tags))).collect();
             }
             self.opt = draft;
             self.apply_theme(ctx);

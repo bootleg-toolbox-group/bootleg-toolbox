@@ -453,6 +453,14 @@ fn fold(text: &str) -> String {
     text.trim().to_lowercase()
 }
 
+/// The Source tag of a folder name, if it has one of the Source list (a retired value too):
+/// the value of the list it answers to, the first one when there are two.
+pub fn source_tag<'a>(name: &str, lists: &'a FolderTagLists) -> Option<&'a TagValue> {
+    let parsed = parse(name, lists);
+    let group = parsed.of(Category::Source).next()?;
+    lists.find(&group.inner).filter(|(list, _)| *list == ListId::Source).map(|(list, i)| &lists.list(list)[i])
+}
+
 /// What a group at the end of a name is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {

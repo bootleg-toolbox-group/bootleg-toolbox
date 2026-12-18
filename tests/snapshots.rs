@@ -513,6 +513,34 @@ fn testdata_shows() {
     });
 }
 
+/// Plan §3.3 (Folder tags, E5): the badge of every show of testdata/ and of the synthetic
+/// shows, read with the code of before (19dc035) into testdata/snapshots/lineage-before-e5.tsv;
+/// a name without a Source tag of the list gives exactly the same badge now.
+#[test]
+#[ignore = "needs testdata/ (local copies of real shows)"]
+fn testdata_badges_as_before() {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = fs::read_to_string(here.join("testdata/snapshots/lineage-before-e5.tsv")).unwrap();
+    let lists = bootleg_toolbox::foldertags::FolderTagLists::default();
+    let mut rows = 0;
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let [path, name, _, info, shown, whence] = line.split('\t').collect::<Vec<_>>()[..] else { panic!("{line}") };
+        let before = (shown != "-").then(|| (shown.to_string(), whence == "info"));
+        assert!(bootleg_toolbox::foldertags::source_tag(name, &lists).is_none(), "{name}: a tag of the list, not comparable");
+        let now = if let Some(synthetic) = path.strip_prefix("tests/") {
+            let info = (info != "-").then(|| bootleg_toolbox::files::LINEAGE_KINDS.into_iter().find(|k| *k == info).unwrap());
+            bootleg_toolbox::files::show_badge(synthetic, &lists, || info)
+        } else {
+            let root = here.join(path);
+            assert!(root.is_dir(), "{path}");
+            bootleg_toolbox::ops::show_lineage(&root, &lists)
+        };
+        assert_eq!(now, before, "{path}");
+        rows += 1;
+    }
+    assert_eq!(rows, 80);
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {

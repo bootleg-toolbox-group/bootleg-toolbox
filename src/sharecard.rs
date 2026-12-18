@@ -21,7 +21,7 @@ pub struct Card {
     /// "1987-08-31 · Sheffield City Hall".
     pub when_where: String,
     /// SBD, AUD...: its badge comes first.
-    pub lineage: Option<&'static str>,
+    pub lineage: Option<String>,
     /// "FLAC 16/44.1", "9 tracks", "45 min 42 s".
     pub facts: Vec<String>,
     /// The checks done: outcome, title, detail.
@@ -60,9 +60,9 @@ pub fn render(card: &Card, cancel: &AtomicBool) -> Image {
         c.text(&sans, left, at.when_where_top + i as f32 * at.when_where.line_height, at.when_where.size, WEAK, line);
     }
     let mut x = left;
-    let pills = card.lineage.map(|l| (l.to_string(), lineage_colours(l))).into_iter().chain(card.facts.iter().map(|f| (f.clone(), (PILL, INK))));
+    let pills = card.lineage.iter().map(|l| (l.clone(), lineage_colours(l))).chain(card.facts.iter().map(|f| (f.clone(), (PILL, INK))));
     for (text, (fill, ink)) in pills {
-        let font = if card.lineage.is_some_and(|l| l == text) { &bold } else { &sans };
+        let font = if card.lineage.as_ref().is_some_and(|l| *l == text) { &bold } else { &sans };
         let w = c.text_width(font, 20.0, &text) + 28.0;
         if x + w > left + column {
             break;
@@ -245,7 +245,9 @@ fn lineage_colours(kind: &str) -> (Rgb, Rgb) {
         "FM" | "Pre-FM" => ([239, 230, 247], [91, 45, 134]),
         "DAT" => ([230, 241, 239], [31, 95, 87]),
         "MTX" => ([236, 235, 245], [63, 58, 120]),
-        _ => ([242, 227, 204], [122, 62, 6]),
+        "AUD" => ([242, 227, 204], [122, 62, 6]),
+        // IEM and the values added to the Source list: neutral, as in the list.
+        _ => ([232, 232, 230], [68, 68, 66]),
     }
 }
 
@@ -456,7 +458,7 @@ mod tests {
             root: PathBuf::from("/nowhere/Show"),
             artist: "An artist with a very long name that will not fit on the card at all, really".into(),
             when_where: "1987-08-31 · A hall".into(),
-            lineage: Some("AUD"),
+            lineage: Some("AUD".into()),
             facts: vec!["FLAC 16/44.1".into(), "9 tracks".into()],
             checks: vec![(Level::Ok, "Lossless origin".into(), "9 tracks".into()), (Level::Warn, "Speed to check".into(), "+1.9 %".into())],
             label: "An artist – A hall 1987-08-31".into(),
@@ -473,7 +475,7 @@ mod tests {
             root: PathBuf::from("/nowhere/Show"),
             artist: artist.into(),
             when_where: when_where.into(),
-            lineage: Some("AUD"),
+            lineage: Some("AUD".into()),
             facts: vec!["FLAC 16/44.1".into(), "8 tracks".into(), "38 min 32 s".into()],
             checks: (0..checks).map(|i| (Level::Ok, format!("Check {i}"), "detail".into())).collect(),
             label: artist.into(),

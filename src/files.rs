@@ -161,6 +161,27 @@ pub fn lineage_of_info(text: &str) -> Option<&'static str> {
     lineage(&lines.join("\n"))
 }
 
+/// The badges of the recording source with their own colour; any other value of the Source
+/// list (IEM, a value added by the user) has a neutral one.
+pub const LINEAGE_KINDS: [&str; 6] = ["MTX", "SBD", "Pre-FM", "FM", "AUD", "DAT"];
+
+/// The badge of a show's recording source and whether it comes from its info file: a Source
+/// tag of the list in the folder name first ("[Matrix]" and "[MTX]" give "MTX", the badge of
+/// before), then the free text of the name (`lineage`), then the info file (`info`, read only
+/// when needed). Without a tag of the list, exactly the badge of before (plan §3.3).
+pub fn show_badge(name: &str, lists: &crate::foldertags::FolderTagLists, info: impl FnOnce() -> Option<&'static str>) -> Option<(String, bool)> {
+    if let Some(value) = crate::foldertags::source_tag(name, lists) {
+        let says = |word: &str| std::iter::once(&value.text).chain(&value.aliases).any(|t| t.trim().eq_ignore_ascii_case(word));
+        let own = |kind: &&&str| says(kind) || (**kind == "MTX" && says("Matrix"));
+        let text = LINEAGE_KINDS.iter().find(own).map_or_else(|| value.text.clone(), |k| k.to_string());
+        return Some((text, false));
+    }
+    if let Some(kind) = lineage(name) {
+        return Some((kind.to_string(), false));
+    }
+    info().map(|kind| (kind.to_string(), true))
+}
+
 // ---------------------------------------------------------------- scanning
 
 /// A disc, set or tape side of a show: "CD1", "Disc 2 - Encore", "Disc Two", "D1", "Set B", "Side A",
@@ -490,6 +511,59 @@ mod tests {
         let info = "Tesla\nSheffield City Hall\n\nSource: Audience > Sony WM-D6C\nLineage: Master DAT > CDR > EAC\nTaper: someone with a board feed";
         assert_eq!(lineage_of_info(info), Some("AUD"));
         assert_eq!(lineage_of_info("01. Intro\n02. Soundboard Blues"), None);
+    }
+
+    /// Plan §3.3: a Source tag of the list first, then the free text of the name, then the
+    /// info file; without a tag of the list, the badge of before.
+    #[test]
+    fn badge_of_a_show() {
+        let lists = crate::foldertags::FolderTagLists::default();
+        let none = || None;
+        let aud = || Some("AUD");
+        let badge = |name: &str, info: Option<&'static str>| show_badge(name, &lists, || info);
+        let pair = |t: &str, from_info: bool| Some((t.to_string(), from_info));
+        // Tags of the list: the six badges of before keep their text.
+        assert_eq!(badge("Tesla - 1987-03-14 - La Crosse [SBD]", None), pair("SBD", false));
+        assert_eq!(badge("Rush - 1981 - Montreal [Matrix]", None), pair("MTX", false));
+        assert_eq!(badge("Rush - 1981 - Montreal [mtx]", None), pair("MTX", false));
+        assert_eq!(badge("Yes - 1977 - Place [Pre-FM] [EX]", None), pair("Pre-FM", false));
+        assert_eq!(badge("Yes - 1977 - Place [IEM]", None), pair("IEM", false));
+        // The tag comes before the free text of the name.
+        assert_eq!(badge("Queen 1986 AUD DAT master [SBD]", None), pair("SBD", false));
+        assert_eq!(badge("Tesla 1987 (SBD) [AUD]", None), pair("AUD", false));
+        // Info file alone; info and a tag (the tag wins); info and free text (the text wins).
+        assert_eq!(show_badge("Tesla - 1987-03-14 - La Crosse", &lists, aud), pair("AUD", true));
+        assert_eq!(show_badge("Tesla - 1987-03-14 - La Crosse [SBD]", &lists, aud), pair("SBD", false));
+        assert_eq!(show_badge("Tesla - 1987-03-14 - La Crosse [IEM]", &lists, aud), pair("IEM", false));
+        assert_eq!(show_badge("Tesla - 1987-03-14 - La Crosse FM", &lists, aud), pair("FM", false));
+        assert_eq!(show_badge("Tesla - 1987-03-14 - La Crosse", &lists, none), None);
+        // The info file is read only when the name says nothing.
+        assert_eq!(show_badge("Tesla [SBD]", &lists, || panic!("info read")), pair("SBD", false));
+        // A value added by the user, renamed, retired.
+        let mut mine = lists.clone();
+        mine.add(crate::foldertags::ListId::Source, "Webcast").unwrap();
+        let i = mine.source.iter().position(|v| v.text == "SBD").unwrap();
+        mine.rename(crate::foldertags::ListId::Source, i, "Soundboard").unwrap();
+        let j = mine.source.iter().position(|v| v.text == "DAT").unwrap();
+        mine.retire(crate::foldertags::ListId::Source, j).unwrap();
+        assert_eq!(show_badge("Band - 2020 - Place [Webcast]", &mine, none), pair("Webcast", false));
+        assert_eq!(show_badge("Band - 2020 - Place [Soundboard]", &mine, none), pair("SBD", false));
+        assert_eq!(show_badge("Band - 2020 - Place [SBD]", &mine, none), pair("SBD", false));
+        assert_eq!(show_badge("Band - 2020 - Place [DAT]", &mine, none), pair("DAT", false));
+        // Not tags of the list: the badge of before, exactly.
+        for name in [
+            "Tesla - 1987-03-14 - La Crosse (SBD)",
+            "Iron Maiden 1995 [AUD1]",
+            "Rush 1981 AUD+SBD Matrix",
+            "Genesis 1980 FM broadcast [24-96]",
+            "Queen 1986 [DAT master]",
+            "Audio - Data - Saudi - FLAC - 1986-03-26 Updated",
+            "Band [SBD] - 1990 - Place",
+            "Band - 1990 - Place [Webcast]",
+        ] {
+            assert_eq!(badge(name, None), lineage(name).map(|k| (k.to_string(), false)), "{name}");
+            assert_eq!(badge(name, Some("AUD")), lineage(name).map(|k| (k.to_string(), false)).or(pair("AUD", true)), "{name}");
+        }
     }
 
     #[test]
