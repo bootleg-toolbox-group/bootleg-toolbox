@@ -461,6 +461,12 @@ pub fn source_tag<'a>(name: &str, lists: &'a FolderTagLists) -> Option<&'a TagVa
     lists.find(&group.inner).filter(|(list, _)| *list == ListId::Source).map(|(list, i)| &lists.list(list)[i])
 }
 
+/// The Quality tags of a folder name as written, without their brackets, in their order (the
+/// Quality column shows the first; two when a name has a duplicate, A3).
+pub fn quality_tags(name: &str, lists: &FolderTagLists) -> Vec<String> {
+    parse(name, lists).of(Category::Quality).map(|g| g.inner.trim().to_string()).collect()
+}
+
 /// What a group at the end of a name is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -1141,5 +1147,16 @@ mod tests {
         for (tracks, expected) in cases {
             assert_eq!(propose_state(tracks), expected, "{tracks:?}");
         }
+    }
+
+    #[test]
+    fn the_quality_tags_of_a_name() {
+        let lists = FolderTagLists::default();
+        assert_eq!(quality_tags("Tesla - 1987-03-14 - La Crosse [SBD] [EX] [LOSSY]", &lists), ["EX"]);
+        assert_eq!(quality_tags("Tesla - 1987 - Place [ vg+ ]", &lists), ["vg+"]);
+        assert_eq!(quality_tags("Tesla - 1987 - Place [A] [24-96]", &lists), ["A"]);
+        assert_eq!(quality_tags("Tesla - 1987 - Place [EX] [VG+]", &lists), ["EX", "VG+"]);
+        assert!(quality_tags("Tesla [EX] - 1987 - Place [SBD]", &lists).is_empty());
+        assert!(quality_tags("Tesla - 1987 - Place", &lists).is_empty());
     }
 }

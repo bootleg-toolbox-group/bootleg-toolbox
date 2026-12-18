@@ -193,6 +193,10 @@ pub struct Options {
     /// The user has chosen the columns (View menu): without a choice, Bits and Rate stay
     /// hidden (the Format column gives them).
     pub columns_chosen: bool,
+    /// The columns the user has already known (titles): a column added by a new version is
+    /// hidden on loading when the user had chosen theirs (`learn_columns`), so that the visible
+    /// columns and their remembered widths do not change. Empty in settings written before.
+    pub known_columns: Vec<String>,
     /// After a torrent is made: open the show's .ffp and info file, to copy them into the
     /// upload form.
     pub open_after_torrent: bool,
@@ -279,8 +283,61 @@ impl Options {
         if self.jobs_auto.is_none() {
             self.jobs_auto = Some(self.jobs == legacy_jobs());
         }
+        self.learn_columns();
+    }
+
+    /// The user has chosen the columns (View menu, right-click on the header).
+    fn chose_columns(&self) -> bool {
+        self.columns_chosen || !self.hidden_columns.is_empty()
+    }
+
+    /// The columns hidden: the user's choice, else `HIDDEN_BY_DEFAULT`.
+    pub fn hidden_columns(&self) -> Vec<String> {
+        if self.chose_columns() {
+            self.hidden_columns.clone()
+        } else {
+            HIDDEN_BY_DEFAULT.map(String::from).to_vec()
+        }
+    }
+
+    /// The titles of the visible columns, in their order (Name always; the compact view leaves
+    /// out what the Format column then gives).
+    pub fn visible_columns(&self) -> Vec<&'static str> {
+        let hidden = self.hidden_columns();
+        COLUMNS
+            .into_iter()
+            .filter(|c| *c == "Name" || !hidden.iter().any(|t| t == c))
+            .filter(|c| !(self.compact && matches!(*c, "Bits" | "Rate" | "Ch")))
+            .collect()
+    }
+
+    /// Plan §6.4 (Folder tags): a column the user has not known yet is hidden when they had
+    /// chosen their columns (without a choice, `HIDDEN_BY_DEFAULT` hides it); then it is known.
+    /// Settings written before `known_columns` knew `COLUMNS_BEFORE_E5`.
+    pub fn learn_columns(&mut self) {
+        if self.known_columns.is_empty() {
+            self.known_columns = COLUMNS_BEFORE_E5.map(String::from).to_vec();
+        }
+        let chose = self.chose_columns();
+        for col in COLUMNS {
+            if !self.known_columns.iter().any(|k| k == col) {
+                if chose && !self.hidden_columns.iter().any(|h| h == col) {
+                    self.hidden_columns.push(col.to_string());
+                }
+                self.known_columns.push(col.to_string());
+            }
+        }
     }
 }
+
+/// The table columns (titles), in their order; Name cannot be hidden.
+pub const COLUMNS: [&str; 12] = ["Name", "Quality", "Format", "Bits", "Rate", "Length", "Wave", "Ch", "SBE", "Source", "Speed", "Result"];
+
+/// The columns of the versions before Folder tags (step 5), in their order.
+pub const COLUMNS_BEFORE_E5: [&str; 11] = ["Name", "Format", "Bits", "Rate", "Length", "Wave", "Ch", "SBE", "Source", "Speed", "Result"];
+
+/// Hidden until the user chooses: Bits and Rate (the Format column gives them), Quality.
+pub const HIDDEN_BY_DEFAULT: [&str; 3] = ["Bits", "Rate", "Quality"];
 
 /// When the folder tag lists of the settings file `app_ron` could not be read (they go back to
 /// their defaults, `foldertags::tolerant`), the file is copied first, next to it, as
@@ -333,6 +390,7 @@ impl Default for Options {
             after_flac_ffp: true,
             hidden_columns: Vec::new(),
             columns_chosen: false,
+            known_columns: Vec::new(),
             open_after_torrent: false,
             tag_scheme: Default::default(),
             tag_write: true,
@@ -2979,6 +3037,7 @@ mod tests {
             collapsed_view: true,
             hidden_columns: vec!["Wave".into(), "Bits".into()],
             columns_chosen: true,
+            known_columns: Vec::new(),
             open_after_torrent: true,
             folder_tags: Default::default(),
         }
@@ -2998,17 +3057,91 @@ mod tests {
         let read = read_settings(SETTINGS_BEFORE_E3).expect("the former settings must read (otherwise everything goes back to the defaults)");
         assert!(!SETTINGS_BEFORE_E3.contains("folder_tags"));
         let (read, expected, default) = (fields(&read), fields(&settings_before_e3()), fields(&Options::default()));
-        assert_eq!(read.len(), 38, "37 former fields and folder_tags");
+        assert_eq!(read.len(), 39, "37 former fields, folder_tags and known_columns");
         for (name, value) in &expected {
             assert_eq!(read.get(name), Some(value), "{name}");
             // The file proves something for each field only if it is not the default. The one
             // exception: CRLF is on by default under Windows, off elsewhere, so no value is away
             // from its default on both (the file has it on: checked away from it under Linux).
-            if name != "folder_tags" && !(name == "crlf" && cfg!(windows)) {
+            if !matches!(name.as_str(), "folder_tags" | "known_columns") && !(name == "crlf" && cfg!(windows)) {
                 assert_ne!(default.get(name), Some(value), "{name} is at its default in the file");
             }
         }
         assert_eq!(read["folder_tags"], serde_json::to_value(crate::foldertags::FolderTagLists::default()).unwrap());
+    }
+
+    /// The visible columns as the versions before Folder tags (step 5) computed them: their 11
+    /// columns, the user's choice or Bits and Rate hidden, the compact view.
+    fn visible_before_e5(o: &Options) -> Vec<&'static str> {
+        let hidden = if o.columns_chosen || !o.hidden_columns.is_empty() { o.hidden_columns.clone() } else { vec!["Bits".into(), "Rate".into()] };
+        COLUMNS_BEFORE_E5
+            .into_iter()
+            .filter(|c| *c == "Name" || !hidden.iter().any(|t| t == c))
+            .filter(|c| !(o.compact && matches!(*c, "Bits" | "Rate" | "Ch")))
+            .collect()
+    }
+
+    /// Settings read again: the same visible columns, in the same order, as before; Quality
+    /// hidden; read a second time, nothing more changes.
+    fn columns_kept(saved: &str) {
+        let mut o = read_settings(saved).expect("settings must read");
+        let before = visible_before_e5(&o);
+        o.migrate();
+        assert_eq!(o.visible_columns(), before);
+        assert!(o.hidden_columns().iter().any(|h| h == "Quality"));
+        assert!(COLUMNS.iter().all(|c| o.known_columns.iter().any(|k| k == c)) && o.known_columns.len() == COLUMNS.len());
+        let again = read_settings(&ron::to_string(&o).unwrap()).unwrap();
+        let mut twice = again.clone();
+        twice.migrate();
+        assert_eq!((twice.visible_columns(), twice.hidden_columns()), (again.visible_columns(), again.hidden_columns()));
+        assert_eq!(twice.visible_columns(), before);
+    }
+
+    /// Plan §6.4: the Quality column, new, is hidden for everyone and the visible columns stay
+    /// as they were (their remembered widths are kept): the settings file of before (hidden
+    /// columns chosen, compact view), no choice, after "Show all columns".
+    #[test]
+    fn a_new_column_leaves_the_visible_columns_as_they_were() {
+        columns_kept(SETTINGS_BEFORE_E3);
+        let body = SETTINGS_BEFORE_E3.trim_end().strip_suffix(')').unwrap();
+        columns_kept(&body.replace("compact:true", "compact:false").replace(",open_after_torrent:true", ",open_after_torrent:true)"));
+        columns_kept("(jobs:4)");
+        columns_kept("(hidden_columns:[],columns_chosen:true)");
+        columns_kept("(hidden_columns:[\"Result\"],columns_chosen:false)");
+        // No choice: Quality joins Bits and Rate.
+        let mut o = read_settings("(jobs:4)").unwrap();
+        o.migrate();
+        assert_eq!(o.visible_columns(), ["Name", "Format", "Length", "Wave", "Ch", "SBE", "Source", "Speed", "Result"]);
+        // Shown by the user since: it stays shown when read again.
+        let mut shown = read_settings("(hidden_columns:[\"Bits\"],columns_chosen:true)").unwrap();
+        shown.migrate();
+        shown.hidden_columns.retain(|h| h != "Quality");
+        let mut again = read_settings(&ron::to_string(&shown).unwrap()).unwrap();
+        again.migrate();
+        assert_eq!(again.visible_columns(), ["Name", "Quality", "Format", "Rate", "Length", "Wave", "Ch", "SBE", "Source", "Speed", "Result"]);
+        // "Show all columns" then shows it too (a limit kept from before, plan §6.4).
+        again.hidden_columns.clear();
+        assert_eq!(again.visible_columns(), COLUMNS);
+    }
+
+    /// The user's own settings file (BT_REAL_APP_RON=<path of app.ron>, the application closed),
+    /// read only: the same visible columns as before, Quality hidden. Nothing of the settings is
+    /// printed, only column titles.
+    #[test]
+    #[ignore = "needs BT_REAL_APP_RON (the user's own settings file)"]
+    fn the_users_settings_keep_their_columns() {
+        let path = std::env::var_os("BT_REAL_APP_RON").expect("BT_REAL_APP_RON");
+        let text = std::fs::read_to_string(&path).expect("app.ron must read");
+        let map: std::collections::HashMap<String, String> = ron::from_str(&text).unwrap_or_else(|_| panic!("app.ron: not a settings map"));
+        let options = map.get("options").unwrap_or_else(|| panic!("app.ron: no options"));
+        let Some(mut o) = read_settings(options) else { panic!("app.ron: the options do not read") };
+        let before = visible_before_e5(&o);
+        o.migrate();
+        let after = o.visible_columns();
+        let hidden = o.hidden_columns().iter().any(|h| h == "Quality");
+        println!("columns before: {before:?}");
+        println!("columns now:    {after:?}  (Quality hidden: {hidden})");
+        assert!(after == before && hidden, "the columns changed");
     }
 
     /// Folder tag lists that do not read lose only themselves: the other settings are read, the

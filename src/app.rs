@@ -571,6 +571,11 @@ fn show_format(files: &[PathBuf], info: &HashMap<PathBuf, AudioInfo>) -> Option<
     Some(ShowFormat { name: top.badge_name(), family: top.family(), resolution: top.resolution(), hires: top.hires(), mixed })
 }
 
+/// The Quality tags of the folder Folder tags would rename for a show (`folderrename::target_folder`).
+fn show_quality(root: &Path, lists: &crate::foldertags::FolderTagLists) -> Vec<String> {
+    crate::foldertags::quality_tags(&file_name(&crate::folderrename::target_folder(root)), lists)
+}
+
 /// A length on the list's clock, pushed to the right of a fixed slot (the width of
 /// "0:00:00": the digits are all as wide, so the clocks line up on their last digit; a
 /// right-to-left layout would stretch the column fitted to its content).
@@ -1207,6 +1212,8 @@ pub struct App {
     bottom_top: f32,
     /// The recording source of each show (SBD, AUD...) and whether its info file gave it.
     lineage: HashMap<PathBuf, Option<(String, bool)>>,
+    /// The Quality tags of each show's folder name (Quality column), read with the badge.
+    quality: HashMap<PathBuf, Vec<String>>,
     /// The size of the files of the list (its summary in the toolbar).
     list_bytes: u64,
     /// When files and shows got their result from a task: their rows glow for a moment.
@@ -1248,6 +1255,7 @@ struct Banner {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Col {
     Name,
+    Quality,
     Format,
     Length,
     Wave,
@@ -1261,11 +1269,12 @@ enum Col {
 }
 
 impl Col {
-    const ALL: [Col; 11] = [Col::Name, Col::Format, Col::Bits, Col::Rate, Col::Length, Col::Wave, Col::Ch, Col::Sbe, Col::Source, Col::Speed, Col::Result];
+    const ALL: [Col; 12] = [Col::Name, Col::Quality, Col::Format, Col::Bits, Col::Rate, Col::Length, Col::Wave, Col::Ch, Col::Sbe, Col::Source, Col::Speed, Col::Result];
 
     fn title(self) -> &'static str {
         match self {
             Col::Name => "Name",
+            Col::Quality => "Quality",
             Col::Format => "Format",
             Col::Length => "Length",
             Col::Wave => "Wave",
@@ -1282,6 +1291,7 @@ impl Col {
     fn describe(self) -> &'static str {
         match self {
             Col::Name => "File or show name",
+            Col::Quality => "Quality tag of the show folder name ([EX], [VG+], [A]…)",
             Col::Format => "Audio format (lossless, lossy or video), bit depth and sample rate (hi-res in violet; on a track, only when it differs from its show)",
             Col::Length => "Length (m:ss, h:mm:ss from an hour; hover a track for minutes:seconds.frames on CD audio)",
             Col::Wave => "Outline of the sound (its loudness), once Lossless?, Speed? or a spectrogram has read the file: fades, silences, level jumps",
@@ -1426,6 +1436,7 @@ impl App {
             checked: HashMap::new(),
             bottom_top: f32::INFINITY,
             lineage: HashMap::new(),
+            quality: HashMap::new(),
             list_bytes: 0,
             fresh: HashMap::new(),
             banner: None,
@@ -1497,24 +1508,15 @@ impl App {
         app
     }
 
-    /// The columns the user hid; without a choice of theirs, Bits and Rate (the Format column
-    /// gives them).
+    /// The columns the user hid; without a choice of theirs, `ops::HIDDEN_BY_DEFAULT`.
     fn hidden_columns(&self) -> Vec<String> {
-        if self.opt.columns_chosen || !self.opt.hidden_columns.is_empty() {
-            self.opt.hidden_columns.clone()
-        } else {
-            vec![Col::Bits.title().to_string(), Col::Rate.title().to_string()]
-        }
+        self.opt.hidden_columns()
     }
 
+    /// `Options::visible_columns`, the titles of `Col` (the same, in the same order: test).
     fn visible_columns(&self) -> Vec<Col> {
-        let hidden = self.hidden_columns();
-        Col::ALL
-            .into_iter()
-            .filter(|c| *c == Col::Name || !hidden.iter().any(|t| t == c.title()))
-            // The compact view leaves out what the Format column then gives.
-            .filter(|c| !(self.opt.compact && matches!(c, Col::Bits | Col::Rate | Col::Ch)))
-            .collect()
+        let titles = self.opt.visible_columns();
+        Col::ALL.into_iter().filter(|c| titles.contains(&c.title())).collect()
     }
 
     /// "FFP and ST5 files", from the Settings.
@@ -1738,6 +1740,7 @@ impl App {
         self.collapsed.clear();
         self.anchor = None;
         self.lineage.clear();
+        self.quality.clear();
         self.list_bytes = 0;
         self.banner = None;
         self.waves.clear();
@@ -1756,6 +1759,9 @@ impl App {
         for show in &self.shows {
             if !self.lineage.contains_key(&show.root) {
                 self.lineage.insert(show.root.clone(), ops::show_lineage(&show.root, &self.opt.folder_tags));
+            }
+            if !self.quality.contains_key(&show.root) {
+                self.quality.insert(show.root.clone(), show_quality(&show.root, &self.opt.folder_tags));
             }
         }
         // Shows arrive unfolded, track titles visible, unless the collapsed view is on; only
@@ -4402,6 +4408,15 @@ impl App {
                         clock_cell(ui, RichText::new(format!("{}{suffix}", fmt_clock(total))), egui::TextStyle::Body.resolve(ui.style()), tip);
                     }
                 }).1),
+                Col::Quality => responses.push(row.col(|ui| {
+                    if let Some([first, ..]) = self.quality.get(&show.root).map(Vec::as_slice) {
+                        let response = ui.label(first.as_str());
+                        let all = &self.quality[&show.root];
+                        if all.len() > 1 {
+                            response.on_hover_text(format!("{} quality tags in the folder name: {} (the first one is shown)", all.len(), all.join(", ")));
+                        }
+                    }
+                }).1),
                 Col::Rate | Col::Bits | Col::Ch | Col::Wave => responses.push(row.col(|_| {}).1),
                 Col::Sbe => responses.push(row.col(|ui| {
                     // Only the SBEs that matter: not those on the last track of a disc.
@@ -4538,6 +4553,8 @@ impl App {
                         paint_wave(ui, levels).on_hover_text("Outline of the sound (its loudness, scaled to the loudest part), from the last analysis that read the file");
                     }
                 }).1),
+                // Read in the show folder's name: on the show row only.
+                Col::Quality => responses.push(row.col(|_| {}).1),
                 Col::Rate => responses.push(row.col(|ui| { ui.label(info.map(|i| i.rate_label()).unwrap_or_default()); }).1),
                 Col::Bits => responses.push(row.col(|ui| {
                     ui.label(info.map(|i| if i.lossy() { "-".to_string() } else { i.bits.to_string() }).unwrap_or_default());
@@ -5031,6 +5048,7 @@ impl App {
             if draft.folder_tags != self.opt.folder_tags {
                 // The badges read the Source list: read again with the new one.
                 self.lineage = self.shows.iter().map(|s| (s.root.clone(), ops::show_lineage(&s.root, &draft.folder_tags))).collect();
+                self.quality = self.shows.iter().map(|s| (s.root.clone(), show_quality(&s.root, &draft.folder_tags))).collect();
             }
             self.opt = draft;
             self.apply_theme(ctx);
@@ -6487,6 +6505,12 @@ mod tests {
 
     /// What the right-click menu offers: a concert, one track, tracks of one or two concerts, a disc, a video, one row
     /// that is a missing file.
+    /// The columns of the table are those of the settings (`ops::COLUMNS`), in the same order.
+    #[test]
+    fn the_columns_are_those_of_the_settings() {
+        assert_eq!(Col::ALL.map(Col::title), crate::ops::COLUMNS);
+    }
+
     #[test]
     fn right_click_menu_rules_follow_the_selection() {
         let show = |root: &str, files: &[&str]| Show { root: PathBuf::from(root), files: files.iter().map(|f| PathBuf::from(format!("{root}/{f}"))).collect() };
