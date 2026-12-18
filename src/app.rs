@@ -81,7 +81,7 @@ const SHARE_TIP: &str = "Make a picture (PNG, 1200 × 630) of each selected show
 const FOLDER_TAGS_TIP: &str = "Add, change or remove the Source, Quality and lossy state tags at the end of the names of the selected show folders ([SBD] [EX] [LOSSY]). A preview comes first; Undo tagging gives the former names back.";
 const REMOVE_TAGS_TIP: &str = "Take the Source, Quality and lossy state tags out of the names of the selected show folders; other brackets are kept. A preview comes first.";
 const CHECKSUMS_TOO_TIP: &str = "The .ffp, .md5, .st5 and .sfv files named after the folder take its new name; their content is not changed.";
-const UNDO_TIP: &str = "Give shows changed by Tag and rename back their former tags, names and checksum files.";
+const UNDO_TIP: &str = "Give shows changed by Tag and rename or Folder tags back their former tags, names and checksum files.";
 
 /// "Tag and rename from info file": what will be written, open for corrections.
 #[derive(Clone)]
@@ -220,12 +220,96 @@ struct SetlistChoice {
     pick: Option<usize>,
 }
 
-/// "Undo tagging": the runs of the undo journal, the shows ticked to be rolled back.
+/// "Undo tagging": the runs of the undo journal (Tag and rename and Folder tags, the latest
+/// first), the shows ticked to be rolled back (run, show).
 struct UndoDialog {
     runs: Vec<(PathBuf, crate::undo::Batch, u64)>,
     ticked: std::collections::HashSet<(usize, usize)>,
     /// "Roll back" was clicked once: the second click confirms.
     confirm: bool,
+}
+
+impl UndoDialog {
+    /// The runs of the journal folder `dir`, the latest first.
+    fn load(dir: Option<&Path>) -> UndoDialog {
+        let runs = dir.map(crate::undo::runs_in).unwrap_or_default().into_iter().map(|(run, batch)| {
+            let size = crate::undo::size(&run);
+            (run, batch, size)
+        });
+        UndoDialog { runs: runs.collect(), ticked: Default::default(), confirm: false }
+    }
+
+    /// Reads the journal again (after a rollback): the shows still to roll back keep their
+    /// tick, no tick stays on a show rolled back.
+    fn reload(&mut self, dir: Option<&Path>) {
+        let kept: Vec<(PathBuf, usize)> = self.ticked.iter().filter_map(|&(r, s)| self.runs.get(r).map(|run| (run.0.clone(), s))).collect();
+        let confirm = self.confirm;
+        *self = UndoDialog::load(dir);
+        self.confirm = confirm;
+        for (run, s) in kept {
+            if let Some(r) = self.runs.iter().position(|(p, b, _)| *p == run && b.shows.get(s).is_some_and(|show| !show.rolled_back)) {
+                self.ticked.insert((r, s));
+            }
+        }
+    }
+
+    /// Latest run first: the run to roll back is the latest one with ticked shows (the runs
+    /// are listed the latest first). An older run first would be refused when a later one
+    /// touched the same folder (A8.4, A8.13). Its ticks are taken off; those of the other runs
+    /// stay for the next click.
+    fn latest_run_first(&mut self) -> Option<(PathBuf, Vec<usize>)> {
+        let r = self.ticked.iter().map(|(r, _)| *r).min()?;
+        let mut shows: Vec<usize> = self.ticked.iter().filter(|(rr, _)| *rr == r).map(|(_, s)| *s).collect();
+        shows.sort_unstable();
+        self.ticked.retain(|(rr, _)| *rr != r);
+        self.confirm = false;
+        Some((self.runs[r].0.clone(), shows))
+    }
+}
+
+/// The title of a run in Undo tagging: its kind, when, what, the size of its journal.
+fn undo_run_title(batch: &crate::undo::Batch, size: u64) -> String {
+    let kind = match batch.kind {
+        crate::undo::RunKind::FolderTags => "Folder tags",
+        crate::undo::RunKind::TagAndRename => "Tag and rename",
+    };
+    // The show itself when there is only one, so that runs of the same minute differ.
+    let what = match batch.shows.as_slice() {
+        [one] => undo_show_line(one).name,
+        shows => ops::plural(shows.len(), "show", "shows"),
+    };
+    let done = if batch.shows.iter().all(|s| s.rolled_back) { ", rolled back" } else { "" };
+    format!("{kind} · {} ({}): {what}  [{}{done}]", crate::undo::date(batch.created), crate::undo::age(batch.created), ops::human_size(size))
+}
+
+/// A show of a run in Undo tagging.
+#[derive(Debug, PartialEq, Eq)]
+struct UndoLine {
+    /// Its checkbox: the show (Tag and rename), its folder's former name (Folder tags).
+    name: String,
+    /// What follows the name on the checkbox (Tag and rename).
+    what: String,
+    /// The weaker line under it (Folder tags): its name now and its checksum files.
+    below: Option<String>,
+    /// On hover: the full path.
+    path: String,
+}
+
+fn undo_show_line(show: &crate::undo::ShowEntry) -> UndoLine {
+    match &show.folder {
+        Some(folder) => {
+            let files = match show.files.len() {
+                0 => "no checksum file".to_string(),
+                n => ops::plural(n, "checksum file", "checksum files"),
+            };
+            UndoLine { name: file_name(&folder.old), what: String::new(), below: Some(format!("→ {} ({files})", file_name(&folder.new))), path: folder.old.display().to_string() }
+        }
+        None => {
+            let renamed = show.files.iter().filter(|f| f.old != f.new).count();
+            let tagged = show.files.iter().filter(|f| f.head.is_some()).count();
+            UndoLine { name: show.name.clone(), what: format!("   ({tagged} tagged, {renamed} renamed)"), below: None, path: show.root.display().to_string() }
+        }
+    }
 }
 
 /// Linux: whether the former name (Bootleg Helper) had an applications menu entry.
@@ -2744,6 +2828,9 @@ impl App {
         }
         if let Some((summary, rescan)) = finished {
             let ended = self.running.take();
+            if let Some(d) = &mut self.undo_dialog {
+                d.reload(crate::undo::dir().as_deref());
+            }
             if let Some(running) = &ended {
                 self.open_for_upload(&running.open_after);
                 if !running.updated.is_empty() {
@@ -3889,11 +3976,7 @@ impl App {
     }
 
     fn open_undo_dialog(&mut self) {
-        let runs: Vec<(PathBuf, crate::undo::Batch, u64)> = crate::undo::list().into_iter().map(|(run, batch)| {
-            let size = crate::undo::size(&run);
-            (run, batch, size)
-        }).collect();
-        self.undo_dialog = Some(UndoDialog { runs, ticked: Default::default(), confirm: false });
+        self.undo_dialog = Some(UndoDialog::load(crate::undo::dir().as_deref()));
     }
 
     fn undo_window(&mut self, ctx: &egui::Context) {
@@ -3902,8 +3985,10 @@ impl App {
         let busy = self.running.is_some();
         egui::Window::new("Undo tagging").collapsible(false).default_size([720.0, 480.0]).open(&mut open).show(ctx, |ui| {
             ui.label(format!(
-                "Each Tag and rename is kept {} days: rolling back gives the files their former tags and names, byte for byte, \
-                 and the checksum files as they were (the checksums and torrents made before match again).",
+                "Each run is kept {} days. Tag and rename: rolling back gives the files their former tags and names, byte for byte, \
+                 and the checksum files as they were (the checksums and torrents made before match again). Folder tags: rolling back \
+                 gives the show folders and their checksum files their former names; nothing inside is rewritten. Roll back the latest \
+                 run first.",
                 crate::undo::KEEP_DAYS
             ));
             ui.add_space(4.0);
@@ -3923,18 +4008,12 @@ impl App {
                 });
             });
             if d.runs.is_empty() {
-                ui.label(RichText::new("Nothing to undo: no Tag and rename in the last days.").weak());
+                ui.label(RichText::new(format!("Nothing to undo: no Tag and rename or Folder tags in the last {} days.", crate::undo::KEEP_DAYS)).weak());
             }
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 for (r, (_, batch, size)) in d.runs.iter().enumerate() {
                     let open_shows: Vec<usize> = (0..batch.shows.len()).filter(|&s| !batch.shows[s].rolled_back).collect();
-                    // The show itself when there is only one, so that runs of the same minute differ.
-                    let what = match batch.shows.as_slice() {
-                        [one] => one.name.clone(),
-                        shows => ops::plural(shows.len(), "show", "shows"),
-                    };
-                    let done = if open_shows.is_empty() { ", rolled back" } else { "" };
-                    let title = format!("{} ({}): {what}  [{}{done}]", crate::undo::date(batch.created), crate::undo::age(batch.created), ops::human_size(*size));
+                    let title = undo_run_title(batch, *size);
                     let title = if open_shows.is_empty() { RichText::new(title).weak() } else { RichText::new(title).strong() };
                     egui::CollapsingHeader::new(title).id_salt(("undo run", r)).default_open(!open_shows.is_empty()).show(ui, |ui| {
                         if open_shows.len() > 1 {
@@ -3947,17 +4026,18 @@ impl App {
                             }
                         }
                         for (s, show) in batch.shows.iter().enumerate() {
-                            let renamed = show.files.iter().filter(|f| f.old != f.new).count();
-                            let tagged = show.files.iter().filter(|f| f.head.is_some()).count();
-                            let what = format!("   ({tagged} tagged, {renamed} renamed)");
+                            let line = undo_show_line(show);
                             if show.rolled_back {
-                                ui.label(RichText::new(format!("{}: rolled back", show.name)).weak());
+                                ui.label(RichText::new(format!("{}: rolled back", line.name)).weak());
                                 continue;
                             }
                             let mut on = d.ticked.contains(&(r, s));
-                            if ui.checkbox(&mut on, format!("{}{what}", show.name)).on_hover_text(show.root.display().to_string()).changed() {
+                            if ui.checkbox(&mut on, format!("{}{}", line.name, line.what)).on_hover_text(&line.path).changed() {
                                 if on { d.ticked.insert((r, s)); } else { d.ticked.remove(&(r, s)); }
                                 d.confirm = false;
+                            }
+                            if let Some(below) = &line.below {
+                                ui.indent(("undo below", r, s), |ui| ui.label(RichText::new(below).weak()));
                             }
                         }
                     });
@@ -3965,16 +4045,11 @@ impl App {
             });
         });
         if go {
-            // One run at a time: the first run with ticked shows (the others stay ticked).
-            let mut runs: Vec<usize> = d.ticked.iter().map(|(r, _)| *r).collect();
-            runs.sort_unstable();
-            if let Some(&r) = runs.first() {
-                let mut shows: Vec<usize> = d.ticked.iter().filter(|(rr, _)| *rr == r).map(|(_, s)| *s).collect();
-                shows.sort_unstable();
-                self.start(Op::Rollback { run: d.runs[r].0.clone(), shows }, Vec::new(), Vec::new(), false);
+            // One run at a time, the latest first; the window stays open, the other runs keep
+            // their ticks for the next click, and the journal is read again when it ends.
+            if let Some((run, shows)) = d.latest_run_first() {
+                self.start(Op::Rollback { run, shows }, Vec::new(), Vec::new(), false);
             }
-            self.undo_dialog = None;
-            return;
         }
         if open && !close {
             self.undo_dialog = Some(d);
@@ -7696,6 +7771,154 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         ops::op_rollback(&ops::Ctx::for_tests(tx), Some(&undo_dir), &run, &[0, 1]);
         assert_eq!(tree(&music), before, "every byte and name back as it was");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------ Undo tagging (commit e)
+
+    /// A small FLAC file: STREAMINFO then bytes standing for the frames.
+    fn small_flac(seed: u8) -> Vec<u8> {
+        let mut data = b"fLaC".to_vec();
+        data.extend([0x80, 0, 0, 34]);
+        let mut info = vec![0x10, 0x00, 0x10, 0x00, 0, 0, 0, 0, 0, 0];
+        info.extend([0x0a, 0xc4, 0x42, 0xf0, 0, 0, 0x10, 0]);
+        info.extend([seed; 16]);
+        data.extend(info);
+        data.extend((0..2000u32).map(|i| (i as u8).wrapping_mul(seed)));
+        data
+    }
+
+    /// A Tag and rename of a show (journal in `undo_dir`): a file tagged and renamed, the .ffp
+    /// rewritten, as the task does.
+    fn tag_and_rename_in(undo_dir: &Path, show: &Path) {
+        use crate::undo::{Recorder, RunKind};
+        let mut rec = Recorder::in_dir(Some(undo_dir.to_path_buf()), RunKind::TagAndRename);
+        let ffp = std::fs::read_dir(show).unwrap().flatten().map(|e| e.path()).find(|p| crate::files::ext_lower(p) == "ffp").unwrap();
+        rec.begin_show(show, std::slice::from_ref(&ffp)).unwrap();
+        let old = show.join("01 Intro.flac");
+        let size = std::fs::metadata(&old).unwrap().len();
+        let head = rec.save_head(&old).unwrap();
+        crate::tagging::write_flac_tags(&old, &[("TITLE", "Intro".into()), ("ARTIST", "Artist".into())]).unwrap();
+        let new = show.join("01 - Intro.flac");
+        std::fs::rename(&old, &new).unwrap();
+        rec.changed(&old, &new, head, size);
+        std::fs::write(&ffp, "01 - Intro.flac:0123\r\n02 Song.flac:4567\r\n").unwrap();
+        rec.end_show().unwrap();
+        rec.finish();
+    }
+
+    /// A show with two tracks and an .ffp named after it; Folder tags renames it to `name`
+    /// (journal in `undo_dir`); its folder now.
+    fn show_renamed(music: &Path, undo_dir: &Path, old: &str, name: &str) -> PathBuf {
+        let root = music.join(old);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("01 Intro.flac"), small_flac(3)).unwrap();
+        std::fs::write(root.join("02 Song.flac"), small_flac(5)).unwrap();
+        std::fs::write(root.join(format!("{old}.ffp")), "01 Intro.flac:0123\r\n02 Song.flac:4567\r\n").unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let request = crate::folderrename::Request { target: root, name: name.into() };
+        assert_eq!(ops::op_folder_tags(&ops::Ctx::for_tests(tx), Some(undo_dir.to_path_buf()), &[request], true), "1 folder renamed.");
+        music.join(name)
+    }
+
+    /// A click on "Roll back" (its confirmation done): the run of `latest_run_first`, rolled
+    /// back by the task, then the journal read again. The error lines of the log.
+    fn click_roll_back(d: &mut UndoDialog, undo_dir: &Path) -> Vec<String> {
+        let (run, shows) = d.latest_run_first().expect("ticked shows");
+        let (tx, rx) = mpsc::channel();
+        ops::op_rollback(&ops::Ctx::for_tests(tx), Some(undo_dir), &run, &shows);
+        d.reload(Some(undo_dir));
+        rx.try_iter().filter_map(|m| match m {
+            Msg::Log(text, Level::Error | Level::Warn) => Some(text),
+            _ => None,
+        }).collect()
+    }
+
+    /// Latest run first: Folder tags A → B, then a Tag and rename in B, both ticked: two clicks
+    /// roll back the Tag and rename, then the Folder tags, without a refusal; every byte back.
+    #[test]
+    fn undo_rolls_back_the_latest_run_first() {
+        let (dir, music) = folder_tags_dir("undo-latest-first");
+        let undo_dir = dir.join("undo");
+        std::fs::create_dir_all(&music).unwrap();
+        let name = "Artist - 1985-06-12 - City";
+        let root = music.join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("01 Intro.flac"), small_flac(3)).unwrap();
+        std::fs::write(root.join("02 Song.flac"), small_flac(5)).unwrap();
+        std::fs::write(root.join(format!("{name}.ffp")), "01 Intro.flac:0123\r\n02 Song.flac:4567\r\n").unwrap();
+        let before = tree(&music);
+        let (tx, _rx) = mpsc::channel();
+        let renamed = format!("{name} [SBD]");
+        ops::op_folder_tags(&ops::Ctx::for_tests(tx), Some(undo_dir.clone()), &[crate::folderrename::Request { target: root.clone(), name: renamed.clone() }], true);
+        tag_and_rename_in(&undo_dir, &music.join(&renamed));
+        let mut d = UndoDialog::load(Some(&undo_dir));
+        assert_eq!(d.runs.len(), 2);
+        assert!(undo_run_title(&d.runs[0].1, d.runs[0].2).starts_with("Tag and rename · "), "the latest first");
+        assert!(undo_run_title(&d.runs[1].1, d.runs[1].2).starts_with("Folder tags · "));
+        d.ticked.extend([(1, 0), (0, 0)]);
+        // First click: the Tag and rename; the Folder tags stays ticked, the window open.
+        assert_eq!(click_roll_back(&mut d, &undo_dir), Vec::<String>::new());
+        assert!(d.runs[0].1.shows[0].rolled_back && !d.runs[1].1.shows[0].rolled_back);
+        assert_eq!(d.ticked, HashSet::from([(1, 0)]));
+        // Second click: the Folder tags.
+        assert_eq!(click_roll_back(&mut d, &undo_dir), Vec::<String>::new());
+        assert!(d.runs.iter().all(|(_, b, _)| b.shows.iter().all(|s| s.rolled_back)));
+        assert!(d.ticked.is_empty());
+        assert_eq!(tree(&music), before, "every byte and name back as it was");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refused rollback (an older Folder tags ticked alone, a later Tag and rename in its
+    /// folder): said in the log, the show back with its box unticked; no tick on a show rolled back.
+    #[test]
+    fn undo_refused_show_comes_back_unticked() {
+        let (dir, music) = folder_tags_dir("undo-refused");
+        let undo_dir = dir.join("undo");
+        let b = show_renamed(&music, &undo_dir, "Band - 1990-01-01 - Place", "Band - 1990-01-01 - Place [AUD]");
+        let other = show_renamed(&music, &undo_dir, "Other - 1991-02-02 - Town", "Other - 1991-02-02 - Town [FM]");
+        tag_and_rename_in(&undo_dir, &b);
+        let mut d = UndoDialog::load(Some(&undo_dir));
+        // Latest first: the Tag and rename, the Folder tags of Other, the Folder tags of Band.
+        let titles: Vec<String> = d.runs.iter().map(|(_, b, size)| undo_run_title(b, *size)).collect();
+        assert!(titles[0].starts_with("Tag and rename · ") && titles[1].contains("Other - 1991-02-02 - Town") && titles[2].contains("Band - 1990-01-01 - Place"), "{titles:?}");
+        d.ticked.extend([(2, 0), (1, 0)]);
+        // The Folder tags of Other first (the later of the two), rolled back.
+        assert_eq!(click_roll_back(&mut d, &undo_dir), Vec::<String>::new());
+        assert!(d.runs[1].1.shows[0].rolled_back && other.parent().unwrap().join("Other - 1991-02-02 - Town").is_dir());
+        // Then Band's, refused: the later Tag and rename comes first.
+        let errors = click_roll_back(&mut d, &undo_dir);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("folder not rolled back") && errors[0].contains("roll that one back first"), "{errors:?}");
+        assert!(!d.runs[2].1.shows[0].rolled_back, "the show is back, to roll back later");
+        assert!(d.ticked.is_empty(), "its box unticked, none on a show rolled back");
+        assert!(b.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The lines of a Folder tags show: its former name, its name now and its checksum files.
+    #[test]
+    fn undo_lines_of_folder_tags() {
+        use crate::undo::{FileEntry, FolderEntry, ShowEntry};
+        let file = |n: &str| FileEntry { old: PathBuf::from(n), new: PathBuf::from(n), head: None, size: 0, after: None };
+        let mut show = ShowEntry {
+            root: PathBuf::from("/m/A [SBD]"),
+            name: "A [SBD]".into(),
+            folder: Some(FolderEntry { old: PathBuf::from("/m/A"), new: PathBuf::from("/m/A [SBD]") }),
+            ..Default::default()
+        };
+        let line = undo_show_line(&show);
+        assert_eq!((line.name.as_str(), line.below.as_deref(), line.path.as_str()), ("A", Some("→ A [SBD] (no checksum file)"), Path::new("/m/A").display().to_string().as_str()));
+        show.files = vec![file("a.ffp")];
+        assert_eq!(undo_show_line(&show).below.as_deref(), Some("→ A [SBD] (1 checksum file)"));
+        show.files.push(file("a.md5"));
+        assert_eq!(undo_show_line(&show).below.as_deref(), Some("→ A [SBD] (2 checksum files)"));
+        let batch = crate::undo::Batch { created: 0, kind: crate::undo::RunKind::FolderTags, shows: vec![show], ..Default::default() };
+        assert!(undo_run_title(&batch, 2048).starts_with("Folder tags · 1970-01-01 00:00:00 UTC ("), "{}", undo_run_title(&batch, 2048));
+        assert!(undo_run_title(&batch, 2048).contains("): A  ["));
+        // Nothing in the journal folder: no run.
+        let (dir, _) = folder_tags_dir("undo-empty");
+        assert!(UndoDialog::load(Some(&dir.join("undo"))).runs.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
