@@ -529,7 +529,7 @@ fn testdata_badges_as_before() {
         assert!(bootleg_toolbox::foldertags::source_tag(name, &lists).is_none(), "{name}: a tag of the list, not comparable");
         let now = if let Some(synthetic) = path.strip_prefix("tests/") {
             let info = (info != "-").then(|| bootleg_toolbox::files::LINEAGE_KINDS.into_iter().find(|k| *k == info).unwrap());
-            bootleg_toolbox::files::show_badge(synthetic, &lists, || info)
+            bootleg_toolbox::files::show_badge(synthetic, synthetic, &lists, || info)
         } else {
             let root = here.join(path);
             assert!(root.is_dir(), "{path}");

@@ -2893,10 +2893,12 @@ pub fn ffp_from_headers(show: &Show) -> Result<(String, usize, usize), String> {
 /// Words in the name of text files that are not the info file of a show.
 const NOT_INFO: [&str; 8] = ["ffp", "md5", "st5", "sfv", "checksum", "fingerprint", "audiochecker", "aucdtect"];
 
-/// The recording source badge of a show (`files::show_badge`): a Source tag of the list in its
-/// folder name, else its free text, else the "Source:" lines of its info file (true).
+/// The recording source badge of a show (`files::show_badge`): a Source tag of the list in the
+/// name of the folder Folder tags renames (`folderrename::target_folder`), else the free text of
+/// its name, else the "Source:" lines of its info file (true).
 pub fn show_lineage(root: &Path, lists: &crate::foldertags::FolderTagLists) -> Option<(String, bool)> {
-    files::show_badge(&files::show_name(root), lists, || {
+    let tagged = file_name(&crate::folderrename::target_folder(root));
+    files::show_badge(&tagged, &files::show_name(root), lists, || {
         info_candidates(root)
             .iter()
             .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() < 1 << 20))

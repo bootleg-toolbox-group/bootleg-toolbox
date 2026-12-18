@@ -166,11 +166,12 @@ pub fn lineage_of_info(text: &str) -> Option<&'static str> {
 pub const LINEAGE_KINDS: [&str; 6] = ["MTX", "SBD", "Pre-FM", "FM", "AUD", "DAT"];
 
 /// The badge of a show's recording source and whether it comes from its info file: a Source
-/// tag of the list in the folder name first ("[Matrix]" and "[MTX]" give "MTX", the badge of
-/// before), then the free text of the name (`lineage`), then the info file (`info`, read only
-/// when needed). Without a tag of the list, exactly the badge of before (plan §3.3).
-pub fn show_badge(name: &str, lists: &crate::foldertags::FolderTagLists, info: impl FnOnce() -> Option<&'static str>) -> Option<(String, bool)> {
-    if let Some(value) = crate::foldertags::source_tag(name, lists) {
+/// tag of the list in `tagged`, the name of the folder Folder tags renames, first ("[Matrix]"
+/// and "[MTX]" give "MTX", the badge of before), then the free text of the show name `name`
+/// (`lineage`), then the info file (`info`, read only when needed). Without a tag of the list,
+/// exactly the badge of before (plan §3.3).
+pub fn show_badge(tagged: &str, name: &str, lists: &crate::foldertags::FolderTagLists, info: impl FnOnce() -> Option<&'static str>) -> Option<(String, bool)> {
+    if let Some(value) = crate::foldertags::source_tag(tagged, lists) {
         let says = |word: &str| std::iter::once(&value.text).chain(&value.aliases).any(|t| t.trim().eq_ignore_ascii_case(word));
         let own = |kind: &&&str| says(kind) || (**kind == "MTX" && says("Matrix"));
         let text = LINEAGE_KINDS.iter().find(own).map_or_else(|| value.text.clone(), |k| k.to_string());
@@ -520,7 +521,11 @@ mod tests {
         let lists = crate::foldertags::FolderTagLists::default();
         let none = || None;
         let aud = || Some("AUD");
-        let badge = |name: &str, info: Option<&'static str>| show_badge(name, &lists, || info);
+        // A show folder that is the folder Folder tags renames.
+        fn same(name: &str, lists: &crate::foldertags::FolderTagLists, info: impl FnOnce() -> Option<&'static str>) -> Option<(String, bool)> {
+            show_badge(name, name, lists, info)
+        }
+        let badge = |name: &str, info: Option<&'static str>| same(name, &lists, || info);
         let pair = |t: &str, from_info: bool| Some((t.to_string(), from_info));
         // Tags of the list: the six badges of before keep their text.
         assert_eq!(badge("Tesla - 1987-03-14 - La Crosse [SBD]", None), pair("SBD", false));
@@ -532,13 +537,13 @@ mod tests {
         assert_eq!(badge("Queen 1986 AUD DAT master [SBD]", None), pair("SBD", false));
         assert_eq!(badge("Tesla 1987 (SBD) [AUD]", None), pair("AUD", false));
         // Info file alone; info and a tag (the tag wins); info and free text (the text wins).
-        assert_eq!(show_badge("Tesla - 1987-03-14 - La Crosse", &lists, aud), pair("AUD", true));
-        assert_eq!(show_badge("Tesla - 1987-03-14 - La Crosse [SBD]", &lists, aud), pair("SBD", false));
-        assert_eq!(show_badge("Tesla - 1987-03-14 - La Crosse [IEM]", &lists, aud), pair("IEM", false));
-        assert_eq!(show_badge("Tesla - 1987-03-14 - La Crosse FM", &lists, aud), pair("FM", false));
-        assert_eq!(show_badge("Tesla - 1987-03-14 - La Crosse", &lists, none), None);
+        assert_eq!(same("Tesla - 1987-03-14 - La Crosse", &lists, aud), pair("AUD", true));
+        assert_eq!(same("Tesla - 1987-03-14 - La Crosse [SBD]", &lists, aud), pair("SBD", false));
+        assert_eq!(same("Tesla - 1987-03-14 - La Crosse [IEM]", &lists, aud), pair("IEM", false));
+        assert_eq!(same("Tesla - 1987-03-14 - La Crosse FM", &lists, aud), pair("FM", false));
+        assert_eq!(same("Tesla - 1987-03-14 - La Crosse", &lists, none), None);
         // The info file is read only when the name says nothing.
-        assert_eq!(show_badge("Tesla [SBD]", &lists, || panic!("info read")), pair("SBD", false));
+        assert_eq!(same("Tesla [SBD]", &lists, || panic!("info read")), pair("SBD", false));
         // A value added by the user, renamed, retired.
         let mut mine = lists.clone();
         mine.add(crate::foldertags::ListId::Source, "Webcast").unwrap();
@@ -546,10 +551,10 @@ mod tests {
         mine.rename(crate::foldertags::ListId::Source, i, "Soundboard").unwrap();
         let j = mine.source.iter().position(|v| v.text == "DAT").unwrap();
         mine.retire(crate::foldertags::ListId::Source, j).unwrap();
-        assert_eq!(show_badge("Band - 2020 - Place [Webcast]", &mine, none), pair("Webcast", false));
-        assert_eq!(show_badge("Band - 2020 - Place [Soundboard]", &mine, none), pair("SBD", false));
-        assert_eq!(show_badge("Band - 2020 - Place [SBD]", &mine, none), pair("SBD", false));
-        assert_eq!(show_badge("Band - 2020 - Place [DAT]", &mine, none), pair("DAT", false));
+        assert_eq!(same("Band - 2020 - Place [Webcast]", &mine, none), pair("Webcast", false));
+        assert_eq!(same("Band - 2020 - Place [Soundboard]", &mine, none), pair("SBD", false));
+        assert_eq!(same("Band - 2020 - Place [SBD]", &mine, none), pair("SBD", false));
+        assert_eq!(same("Band - 2020 - Place [DAT]", &mine, none), pair("DAT", false));
         // Not tags of the list: the badge of before, exactly.
         for name in [
             "Tesla - 1987-03-14 - La Crosse (SBD)",
