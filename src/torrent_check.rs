@@ -90,11 +90,25 @@ fn text(v: Option<&(Value, (usize, usize))>) -> Option<String> {
     }
 }
 
-/// "http://tracker.example.org:2710/abcdef123/announce" -> "tracker.example.org"
-fn tracker_host(url: &str) -> String {
-    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    let host = rest.split(['/', '?']).next().unwrap_or(rest);
-    host.rsplit('@').next().unwrap_or(host).split(':').next().unwrap_or(host).to_string()
+/// Shown in place of an announce URL whose host cannot be read: never the URL itself.
+pub const UNREADABLE_TRACKER: &str = "unreadable address";
+
+/// The host of an announce URL, the only part of it ever shown (the passkey is personal):
+/// "http://tracker.example.org:2710/abcdef123/announce" -> "tracker.example.org". None when
+/// the URL has no scheme or no plain host name.
+pub fn tracker_host(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = match host_port.strip_prefix('[') {
+        Some(v6) => &host_port[..v6.find(']')? + 2],
+        None => host_port.split(':').next().unwrap_or(""),
+    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || ".-_[]:".contains(c);
+    (!host.is_empty() && host.chars().all(plain) && !host.starts_with(['.', '-'])).then(|| host.to_ascii_lowercase())
 }
 
 pub fn read(path: &Path) -> Result<Torrent, String> {
@@ -167,7 +181,7 @@ pub fn read(path: &Path) -> Result<Torrent, String> {
         pieces,
         private,
         source: text(info.get(b"source".as_slice())),
-        tracker: announce.map(|a| tracker_host(&a)),
+        tracker: announce.map(|a| tracker_host(&a).unwrap_or_else(|| UNREADABLE_TRACKER.into())),
         created_by: text(top.get(b"created by".as_slice())),
         info_hash,
     })
@@ -336,8 +350,28 @@ mod tests {
 
     #[test]
     fn passkey_hidden() {
-        assert_eq!(tracker_host("http://tracker.example.org:2710/abc123/announce"), "tracker.example.org");
-        assert_eq!(tracker_host("https://user:pw@t.example.net/announce.php?passkey=x"), "t.example.net");
+        assert_eq!(tracker_host("http://tracker.example.org:2710/abc123/announce").as_deref(), Some("tracker.example.org"));
+        assert_eq!(tracker_host("https://user:pw@t.example.net/announce.php?passkey=x").as_deref(), Some("t.example.net"));
+        assert_eq!(tracker_host(" HTTP://T.Example.net/0123456789abcdef/announce ").as_deref(), Some("t.example.net"));
+        assert_eq!(tracker_host("udp://[2001:db8::1]:6969/announce?passkey=x").as_deref(), Some("[2001:db8::1]"));
+        // Unreadable: nothing of the URL comes out, the passkey least of all.
+        for url in ["0123456789abcdef", "tracker.example.org/0123456789abcdef/announce", "://0123456789abcdef", "http://", "http:///0123456789abcdef", "http://0123456789abcdef%20x/announce", "http://[0123456789abcdef/announce", "h t://x.org/a"] {
+            assert_eq!(tracker_host(url), None, "{url}");
+        }
+    }
+
+    /// A .torrent whose announce URL cannot be read shows a neutral text, not the URL.
+    #[test]
+    fn unreadable_announce_is_not_shown() {
+        let dir = std::env::temp_dir().join(format!("bt-announce-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("x.torrent");
+        let torrent = |announce: &str| format!("d8:announce{}:{announce}4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAAee", announce.len());
+        std::fs::write(&file, torrent("0123456789abcdef/announce")).unwrap();
+        assert_eq!(read(&file).unwrap().tracker.as_deref(), Some(UNREADABLE_TRACKER));
+        std::fs::write(&file, torrent("http://t.example.org/0123456789abcdef/announce")).unwrap();
+        assert_eq!(read(&file).unwrap().tracker.as_deref(), Some("t.example.org"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Found by fuzzing: a string length near 2^64 made the end overflow.

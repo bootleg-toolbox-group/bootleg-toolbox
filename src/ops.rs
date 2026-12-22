@@ -2312,7 +2312,12 @@ pub fn op_torrent(ctx: &Ctx, shows: &[Show], trackers: &[Tracker]) -> String {
     for t in trackers {
         let (label, tag, announce) = (t.label(&ctx.opt), t.tag(&ctx.opt), t.announce(&ctx.opt));
         if tag.is_empty() {
-            ctx.log(format!("A tracker has no name (see Settings): skipped{}", if announce.is_empty() { String::new() } else { format!(" ({announce})") }), Level::Error);
+            // The host only: the rest of an announce URL can hold the user's passkey.
+            let host = match announce.is_empty() {
+                true => String::new(),
+                false => format!(" ({})", crate::torrent_check::tracker_host(&announce).as_deref().unwrap_or(crate::torrent_check::UNREADABLE_TRACKER)),
+            };
+            ctx.log(format!("A tracker has no name (see Settings): skipped{host}"), Level::Error);
         } else if announce.is_empty() {
             ctx.log(format!("No announce URL set for {label} (see Settings)"), Level::Error);
         } else {
@@ -3608,5 +3613,33 @@ mod tests {
         assert!(messages.iter().any(|m| matches!(m, Msg::Missing { path, .. } if path.ends_with("gone.wav"))));
         // 3 checksums: the ST5 error, the missing file, the MD5 that matches.
         assert!(summary.starts_with("3 checksum(s) verified: 1 OK, 2 error(s)"), "{summary}");
+    }
+
+    /// A tracker added in Settings without a name is skipped with an error that names its
+    /// host only: the rest of its announce URL (the passkey) never reaches the log.
+    #[test]
+    fn a_nameless_tracker_shows_its_host_never_the_passkey() {
+        let passkey = "0123456789abcdef0123456789abcdef";
+        let opt = Options {
+            custom_trackers: vec![
+                CustomTracker { name: " ".into(), announce: format!("https://user:pw@Tracker.Example.org:2710/{passkey}/announce?passkey={passkey}") },
+                CustomTracker { name: String::new(), announce: format!("tracker.example.net/announce.php?passkey={passkey}") },
+            ],
+            ..Options::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = Ctx { tx, cancel: Arc::new(AtomicBool::new(false)), opt, done: AtomicUsize::new(0), total: AtomicUsize::new(0), rescan: AtomicBool::new(false) };
+        let summary = op_torrent(&ctx, &[], &[Tracker::Custom(0), Tracker::Custom(1)]);
+        drop(ctx);
+        let logs: Vec<(String, Level)> = rx.try_iter().filter_map(|m| if let Msg::Log(t, l) = m { Some((t, l)) } else { None }).collect();
+        assert_eq!(summary, "Nothing to do.");
+        assert_eq!(
+            logs,
+            vec![
+                ("A tracker has no name (see Settings): skipped (tracker.example.org)".to_string(), Level::Error),
+                ("A tracker has no name (see Settings): skipped (unreadable address)".to_string(), Level::Error),
+            ]
+        );
+        assert!(logs.iter().all(|(t, _)| !t.contains(passkey) && !t.contains("pw")), "{logs:?}");
     }
 }
