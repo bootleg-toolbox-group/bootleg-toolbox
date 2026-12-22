@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -346,27 +346,179 @@ pub const COLUMNS_BEFORE_E5: [&str; 11] = ["Name", "Format", "Bits", "Rate", "Le
 /// Hidden until the user chooses: Bits and Rate (the Format column gives them), Quality.
 pub const HIDDEN_BY_DEFAULT: [&str; 3] = ["Bits", "Rate", "Quality"];
 
+/// What became of the folder tag lists that could not be read (`backup_unreadable_lists`).
+#[derive(Debug, PartialEq)]
+pub enum ListsBackup {
+    /// Written now, to this file.
+    Made(PathBuf),
+    /// A copy made earlier is there: kept, not replaced.
+    Earlier(PathBuf),
+    /// The lists could not be found in the settings file (the reason).
+    NotKept(String),
+    /// The copy could not be written (the error); nothing is left of it.
+    WriteFailed(String),
+}
+
 /// When the folder tag lists of the settings file `app_ron` could not be read (they go back to
-/// their defaults, `foldertags::tolerant`), the file is copied first, next to it, as
-/// "<name>.folder-tags-unreadable.bak": the lists the user had are not lost when the settings
-/// are saved again. An existing copy is never overwritten (the first one is the one that holds
-/// the lists). Gives the copy's path and whether it was made now (false: an earlier copy kept).
-pub fn backup_unreadable_settings(app_ron: &Path) -> std::io::Result<(PathBuf, bool)> {
-    let name = app_ron.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "app.ron".into());
-    let backup = app_ron.with_file_name(format!("{name}.folder-tags-unreadable.bak"));
-    let mut source = std::fs::File::open(app_ron)?;
+/// their defaults, `foldertags::tolerant`), the lists as they were written are copied first,
+/// next to it, as "folder-tags-unreadable.ron": they are not lost when the settings are saved
+/// again. Only the value of the `folder_tags` field is copied, never the rest of the settings
+/// (the setlist.fm key, the announce URLs): its exact text, or failing that the value read
+/// again and rewritten (`rewritten_field`). An existing copy is never replaced (the first one
+/// is the one that holds the lists).
+pub fn backup_unreadable_lists(app_ron: &Path) -> ListsBackup {
+    let backup = app_ron.with_file_name("folder-tags-unreadable.ron");
+    if backup.exists() {
+        return ListsBackup::Earlier(backup);
+    }
+    let text = match std::fs::read_to_string(app_ron) {
+        Ok(text) => text,
+        Err(e) => return ListsBackup::NotKept(format!("the settings file cannot be read: {e}")),
+    };
+    // eframe's file: a map of names to RON texts, "options" being these settings.
+    let Some(options) = ron::from_str::<HashMap<String, String>>(&text).ok().and_then(|mut map| map.remove("options")) else {
+        return ListsBackup::NotKept("the settings file does not read".into());
+    };
+    let lists = match ron_field_text(&options, "folder_tags") {
+        Some(exact) => format!("{exact}\n"),
+        None => match rewritten_field(&options, "folder_tags") {
+            Some(value) => format!("// Read again and rewritten: the layout and unquoted names may differ from the settings file.\n{value}\n"),
+            None => return ListsBackup::NotKept("they are not found in the settings file".into()),
+        },
+    };
     let mut target = match std::fs::OpenOptions::new().write(true).create_new(true).open(&backup) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok((backup, false)),
-        Err(e) => return Err(e),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return ListsBackup::Earlier(backup),
+        Err(e) => return ListsBackup::WriteFailed(e.to_string()),
     };
-    let copied = std::io::copy(&mut source, &mut target).and_then(|_| target.sync_all());
-    if let Err(e) = copied {
+    if let Err(e) = target.write_all(lists.as_bytes()).and_then(|_| target.sync_all()) {
         drop(target);
         let _ = std::fs::remove_file(&backup);
-        return Err(e);
+        return ListsBackup::WriteFailed(e.to_string());
     }
-    Ok((backup, true))
+    ListsBackup::Made(backup)
+}
+
+/// The exact text of the value of `field` in the RON struct `text` ("(a:1,field:(...),b:2)"),
+/// looked for only as a field name of the struct itself: never inside a string, a raw string,
+/// a character, a comment or a nested value. None when the field is not there, has no value
+/// or does not end (a truncated file, unbalanced brackets).
+fn ron_field_text<'a>(text: &'a str, field: &str) -> Option<&'a str> {
+    let b = text.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // Where the comments and the white space after `i` end (None: a comment that does not end).
+    let skip_blank = |mut i: usize| -> Option<usize> {
+        loop {
+            match (b.get(i), b.get(i + 1)) {
+                (Some(c), _) if c.is_ascii_whitespace() => i += 1,
+                (Some(b'/'), Some(b'/')) => i = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n + 1),
+                (Some(b'/'), Some(b'*')) => {
+                    // Block comments nest in RON.
+                    let (mut depth, mut j) = (0usize, i);
+                    loop {
+                        match (b.get(j), b.get(j + 1)) {
+                            (Some(b'/'), Some(b'*')) => (depth, j) = (depth + 1, j + 2),
+                            (Some(b'*'), Some(b'/')) => {
+                                (depth, j) = (depth - 1, j + 2);
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            (Some(_), _) => j += 1,
+                            (None, _) => return None,
+                        }
+                    }
+                    i = j;
+                }
+                _ => return Some(i),
+            }
+        }
+    };
+    // Where a string, raw string or character starting at `i` ends (None: it does not end).
+    let skip_quoted = |i: usize| -> Option<usize> {
+        let quote = b[i];
+        let mut j = i + 1;
+        while j < b.len() {
+            match b[j] {
+                b'\\' => j += 2,
+                c if c == quote => return Some(j + 1),
+                _ => j += 1,
+            }
+        }
+        None
+    };
+    let raw_string = |i: usize| -> Option<Option<usize>> {
+        // r"...", r#"..."#: Some(end), or None when `i` does not start one.
+        let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
+        if b.get(i + 1 + hashes) != Some(&b'"') {
+            return None;
+        }
+        let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
+        let body = i + 2 + hashes;
+        Some(b[body..].windows(close.len()).position(|w| w == close.as_slice()).map(|n| body + n + close.len()))
+    };
+    let mut stack: Vec<u8> = Vec::new();
+    // At the struct's own level, right after "(" or ",": a field name may come.
+    let mut key_next = false;
+    let mut value: Option<usize> = None;
+    let mut i = 0;
+    loop {
+        i = skip_blank(i)?;
+        let &c = b.get(i)?;
+        if c == b'r' && (i == 0 || !ident(b[i - 1])) {
+            if let Some(end) = raw_string(i) {
+                (i, key_next) = (end?, false);
+                continue;
+            }
+        }
+        match c {
+            b'"' | b'\'' => (i, key_next) = (skip_quoted(i)?, false),
+            b'(' | b'[' | b'{' => {
+                stack.push(c);
+                key_next = stack.len() == 1 && c == b'(';
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                let open = stack.pop()?;
+                if (open, c) != (b'(', b')') && (open, c) != (b'[', b']') && (open, c) != (b'{', b'}') {
+                    return None;
+                }
+                if stack.is_empty() && open == b'(' {
+                    // The end of the struct: the value, if it was the last field.
+                    return value.map(|v| text[v..i].trim_end()).filter(|v| !v.is_empty());
+                }
+                (key_next, i) = (false, i + 1);
+            }
+            b',' if stack.len() == 1 && value.is_some() => return value.map(|v| text[v..i].trim_end()).filter(|v| !v.is_empty()),
+            b',' => (key_next, i) = (stack.len() == 1, i + 1),
+            c if key_next && (c.is_ascii_alphabetic() || c == b'_') => {
+                // A field name (r#name: a raw identifier), then ":".
+                let start = if b[i..].starts_with(b"r#") { i + 2 } else { i };
+                let end = start + b[start..].iter().take_while(|&&c| ident(c)).count();
+                let after = skip_blank(end)?;
+                key_next = false;
+                if b.get(after) != Some(&b':') {
+                    i = end;
+                    continue;
+                }
+                i = after + 1;
+                if &text[start..end] == field && value.is_none() {
+                    value = Some(skip_blank(i)?);
+                }
+            }
+            c if ident(c) => i += b[i..].iter().take_while(|&&c| ident(c)).count(),
+            _ => (key_next, i) = (false, i + 1),
+        }
+    }
+}
+
+/// The value of `field` in the RON struct `text`, read as a generic RON value and written
+/// again: the lists are kept, not their layout (and a generic value loses the names of enum
+/// variants written as identifiers). None when the text does not read or has no such field.
+fn rewritten_field(text: &str, field: &str) -> Option<String> {
+    let ron::Value::Map(map) = ron::from_str::<ron::Value>(text).ok()? else { return None };
+    let value = map.iter().find(|(k, _)| matches!(k, ron::Value::String(s) if s == field)).map(|(_, v)| v)?;
+    ron::ser::to_string_pretty(value, ron::ser::PrettyConfig::default()).ok()
 }
 
 impl Default for Options {
@@ -3265,27 +3417,107 @@ mod tests {
         assert!(read_settings(&format!("{body},folder_tags:(source:[)")).is_none());
     }
 
-    /// The copy of a settings file whose folder tag lists do not read: made once, next to it,
-    /// never overwritten.
+    /// A settings file as eframe writes it (a map of RON texts), around these options.
+    fn app_ron(options: &str) -> String {
+        let map: HashMap<String, String> = [("options".to_string(), options.to_string())].into();
+        ron::ser::to_string_pretty(&map, Default::default()).unwrap()
+    }
+
+    const FAKE_KEY: &str = "fake-setlistfm-key-0f1e2d3c";
+    const FAKE_PASSKEY: &str = "fakepasskey0123456789abcdef";
+
+    /// The test settings with a fake key and passkey, `before` written in strings that a careless
+    /// search would take for the field, and these folder tag lists.
+    fn secret_settings(lists: &str) -> String {
+        let body = SETTINGS_BEFORE_E3.trim_end().strip_suffix(')').unwrap();
+        let body = body
+            .replace("not-a-real-key", FAKE_KEY)
+            .replace("http://dime.example/announce", &format!("https://dime.example/{FAKE_PASSKEY}/announce"))
+            .replace("http://other.example/announce", &format!("https://other.example/announce?passkey={FAKE_PASSKEY}&folder_tags:(source:[\\\"x\\\"])"))
+            .replace("/data/mp3", "/data/folder_tags: (fake)/mp3");
+        assert!(body.contains(FAKE_KEY) && body.contains(FAKE_PASSKEY));
+        format!("{body},folder_tags:{lists})")
+    }
+
+    /// The lists whose `quality_scale:Grades` does not read (an identifier, not a string).
+    const BAD_LISTS: &str = "(source:[(value:\"SBD\",shown:\"Soundboard\")], quality_scale:Grades /* hand-edited */)";
+
+    /// Unreadable folder tag lists are copied alone, character for character: never the key,
+    /// the announce URLs or the rest of the settings; a copy is made once, never replaced.
     #[test]
-    fn unreadable_settings_are_copied_once() {
-        let dir = std::env::temp_dir().join(format!("bt-settings-backup-{}", std::process::id()));
+    fn unreadable_lists_are_copied_alone_and_once() {
+        let dir = std::env::temp_dir().join(format!("bt-lists-backup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("app.ron");
-        let copy = dir.join("app.ron.folder-tags-unreadable.bak");
+        let copy = dir.join("folder-tags-unreadable.ron");
         // No settings file: nothing is made.
-        assert!(backup_unreadable_settings(&file).is_err());
+        assert!(matches!(backup_unreadable_lists(&file), ListsBackup::NotKept(_)));
         assert!(!copy.exists());
-        std::fs::write(&file, "first").unwrap();
-        assert_eq!(backup_unreadable_settings(&file).unwrap(), (copy.clone(), true));
-        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "first");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "first", "the settings file is not touched");
+        let options = secret_settings(BAD_LISTS);
+        assert!(read_settings(&options).unwrap().folder_tags.unreadable, "the test lists must not read");
+        let settings = app_ron(&options);
+        std::fs::write(&file, &settings).unwrap();
+        assert_eq!(backup_unreadable_lists(&file), ListsBackup::Made(copy.clone()));
+        let kept = std::fs::read_to_string(&copy).unwrap();
+        assert_eq!(kept, format!("{BAD_LISTS}\n"));
+        assert!(kept.contains("quality_scale:Grades"));
+        assert!(!kept.contains(FAKE_KEY) && !kept.contains(FAKE_PASSKEY) && !kept.contains("announce"), "{kept}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), settings, "the settings file is not touched");
         // Again (the lists still do not read, or again later): the first copy is kept.
-        std::fs::write(&file, "second").unwrap();
-        assert_eq!(backup_unreadable_settings(&file).unwrap(), (copy.clone(), false));
-        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "first");
+        std::fs::write(&file, app_ron(&secret_settings("42"))).unwrap();
+        assert_eq!(backup_unreadable_lists(&file), ListsBackup::Earlier(copy.clone()));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), kept);
+        // A truncated field: no copy at all, the rest of the settings least of all.
+        std::fs::remove_file(&copy).unwrap();
+        let truncated = secret_settings(BAD_LISTS);
+        let truncated = &truncated[..truncated.find("quality_scale").unwrap()];
+        std::fs::write(&file, app_ron(truncated)).unwrap();
+        assert!(matches!(backup_unreadable_lists(&file), ListsBackup::NotKept(_)));
+        assert!(!copy.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The field is looked for as a field of the struct only: not in a string, a raw string, a
+    /// character, a comment or a nested value; escapes and nested comments are followed.
+    #[test]
+    fn the_folder_tags_field_is_found_only_as_a_field() {
+        fn field(text: &str) -> Option<&str> {
+            ron_field_text(text, "folder_tags")
+        }
+        assert_eq!(field(&secret_settings(BAD_LISTS)), Some(BAD_LISTS));
+        assert_eq!(field("(folder_tags:42)"), Some("42"));
+        assert_eq!(field("Options( r#folder_tags : [1, (2)] , b:3)"), Some("[1, (2)]"));
+        assert_eq!(field("#![enable(implicit_some)]\n(a:1,folder_tags:(x:\"a)\"),)"), Some("(x:\"a)\")"));
+        let decoys = concat!(
+            "(a:\"folder_tags: (1) \\\" folder_tags:(2)\",",
+            " b:r#\"folder_tags:(3) \" , folder_tags:(4)\"#,",
+            " c:'\"', d:'\\'',",
+            " // folder_tags:(5)\n",
+            " /* folder_tags:(6) /* nested */ folder_tags:(7) */",
+            " e:(folder_tags:(8)), f:[folder_tags], g:{\"folder_tags\":(9)},",
+            " folder_tags:(real:\")\"),",
+            " h:1)",
+        );
+        assert_eq!(field(decoys), Some("(real:\")\")"));
+        // Absent, empty, truncated, unbalanced or unterminated: nothing.
+        for bad in [
+            "(a:\"folder_tags:(1)\")",
+            "(folder_tags:,a:1)",
+            "(a:1,folder_tags:(source:[\"SBD\"",
+            "(folder_tags:(1],a:1)",
+            "(a:\"folder_tags:(1),",
+            "(folder_tags:(1) /* never closed",
+            "(a:r#\"no end\", folder_tags:(1))",
+            "(e:(folder_tags:(8)))",
+        ] {
+            assert_eq!(field(bad), None, "{bad}");
+        }
+        // The fallback: the value read again and rewritten, and nothing when it does not read.
+        let rewritten = rewritten_field("(a:\"k\",folder_tags:(source:[\"SBD\"]))", "folder_tags").unwrap();
+        assert!(rewritten.contains("\"SBD\"") && !rewritten.contains('k'), "{rewritten}");
+        assert_eq!(rewritten_field("(a:1,folder_tags:(source:[\"SBD\"", "folder_tags"), None);
+        assert_eq!(rewritten_field("(a:1)", "folder_tags"), None);
     }
 
     /// Found by fuzzing: these bytes, named .m4a, make symphonia 0.5's AAC (ADTS) reader

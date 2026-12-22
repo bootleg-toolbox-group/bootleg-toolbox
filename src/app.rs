@@ -1846,21 +1846,17 @@ impl App {
             style.visuals.widgets.inactive.fg_stroke.color = Color32::from_gray(25);
         });
         app.apply_theme(&cc.egui_ctx);
-        // Folder tag lists that could not be read went back to their defaults: the settings file
-        // is copied as it is, before anything saves them again.
+        // Folder tag lists that could not be read went back to their defaults: the lists as they
+        // were written are copied (never the rest of the settings), before anything saves them again.
         if app.opt.folder_tags.unreadable {
+            let lost = "Folder tag lists could not be read from the settings: back to their defaults";
             let file = eframe::storage_dir("bootleg-toolbox").map(|d| d.join("app.ron"));
-            let text = match file.as_deref().map(ops::backup_unreadable_settings) {
-                Some(Ok((copy, true))) => format!(
-                    "Folder tag lists could not be read from the settings: back to their defaults. The settings file as it was is kept in {}.",
-                    copy.display()
-                ),
-                Some(Ok((copy, false))) => format!(
-                    "Folder tag lists could not be read from the settings: back to their defaults. An earlier copy of the settings file is kept, not replaced: {}.",
-                    copy.display()
-                ),
-                Some(Err(e)) => format!("Folder tag lists could not be read from the settings: back to their defaults (no copy of the settings file could be made: {e})."),
-                None => "Folder tag lists could not be read from the settings: back to their defaults.".into(),
+            let text = match file.as_deref().map(ops::backup_unreadable_lists) {
+                Some(ops::ListsBackup::Made(copy)) => format!("{lost}. The lists as they were are kept in {}.", copy.display()),
+                Some(ops::ListsBackup::Earlier(copy)) => format!("{lost}. An earlier copy of the lists is kept, not replaced: {}.", copy.display()),
+                Some(ops::ListsBackup::NotKept(why)) => format!("{lost}. The lists as they were could not be kept ({why})."),
+                Some(ops::ListsBackup::WriteFailed(e)) => format!("{lost} (no copy of the lists could be made: {e})."),
+                None => format!("{lost}."),
             };
             app.log.push((text, Level::Warn));
         }
