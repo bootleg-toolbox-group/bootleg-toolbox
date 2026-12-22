@@ -77,8 +77,9 @@ undone.
 
 The program makes no network connection unless you ask for one: to check for a new
 version (Help > Check for updates, or the Settings option, off by default), it asks
-github.com for the latest release, sending nothing but its name and version; to get a
-setlist, it asks setlist.fm with your API key, the artist and the date of the show.
+github.com for the latest release, sending only its name and version (GitHub also sees
+your IP address, as with any connection); to get a setlist, it asks setlist.fm with your
+API key, the artist and the date of the show.
 
 ## Download
 
@@ -179,9 +180,17 @@ specifically requested by the user or the person installing or operating it.
 
 The program connects to the network only when the user asks for it: the update check, off
 by default (Help > Check for updates, or the Settings option), asks github.com for the
-latest release, sending nothing but its name and version; Get setlist from setlist.fm and
-the Tag and rename window's setlist.fm button send the user's own setlist.fm API key, the
-artist and the date of the show to api.setlist.fm.
+latest release, sending only its name and version (GitHub also sees your IP address, as
+with any connection); Get setlist from setlist.fm and the Tag and rename window's
+setlist.fm button send the user's own setlist.fm API key, the artist and the date of the
+show to api.setlist.fm.
+
+The setlist.fm API key is stored in plain text in the settings file, `app.ron`
+(`~/.local/share/bootleg-toolbox/` on Linux, `%APPDATA%\bootleg-toolbox\data\` on
+Windows), protected only by your user account's file permissions. To delete it, empty the
+field in Settings > setlist.fm and click Save, or delete `app.ron` while the program is
+closed. Details, including what GitHub and setlist.fm receive and what stays on your
+computer: [PRIVACY.md](PRIVACY.md).
 
 ## Licence
 
